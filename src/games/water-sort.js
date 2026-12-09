@@ -182,6 +182,8 @@ export function createWaterSortGame(state, env) {
   const doc = env.document;
   const win = env.window;
   const root = env.root;
+  const propHas=env.props?.has||(()=>false), propPending=env.props?.pending||(()=>false);
+  const propActive=title=>propHas(title)||propPending(title);
   ensureStyles(doc);
   root.innerHTML = '<div class="wb-water-sort-shell"><div class="wb-water-sort-top"><div class="wb-water-sort-stat"><span>关卡</span><b id="wb-water-level"></b></div><div class="wb-water-sort-stat"><span>总分</span><b id="wb-water-score"></b></div><div class="wb-water-sort-stat"><span>步数 / 奖励线</span><b id="wb-water-moves" title="奖励线为本关内置参考步数的110%；不超过奖励线通关即可奖励1个空瓶。"></b></div><div class="wb-water-sort-stat"><span>难度</span><b id="wb-water-difficulty"></b></div></div><div class="wb-water-sort-board" id="wb-water-board"><div class="wb-water-banner" id="wb-water-banner"></div></div><div class="wb-water-tools"><button type="button" class="wb-btn wb-water-tool" data-tool="undo"><i>↶</i>撤回</button><button type="button" class="wb-btn wb-water-tool" data-tool="hint"><i>◎</i>提示 <b id="wb-water-hint"></b></button><button type="button" class="wb-btn wb-water-tool" data-tool="extra"><i>＋</i>空瓶 <b id="wb-water-extra"></b></button><button type="button" class="wb-btn wb-water-tool" data-tool="reset" title="重置本关"><i>↻</i>重置</button><button type="button" class="wb-btn wb-water-tool" data-tool="finish" title="结束并结算本局"><i>■</i>结算</button></div></div>';
 
@@ -218,11 +220,19 @@ export function createWaterSortGame(state, env) {
     : Number.isInteger(item.from) && Number.isInteger(item.to) && item.from !== item.to
       && !!bottles[item.from] && !!bottles[item.to] && item.source.length > 0) : [];
   const limits = { hint:3, extra:5 };
+  const savedHintLimit=limits.hint+(propActive('防死局提示')?10:0);
   let tools = Object.fromEntries(Object.entries(limits).map(([key, limit]) => {
     const saved = Number(state?.tools?.[key]);
     const amount = Number.isFinite(saved) ? saved : limit;
-    return [key, Math.min(limit, Math.max(0, Math.floor(amount)))];
+    return [key, Math.min(key==='hint'?savedHintLimit:limit, Math.max(0, Math.floor(amount)))];
   }));
+  const bonusHintProp=propActive('防死局提示');
+  let bonusHints=bonusHintProp ? Math.max(0,Math.min(10,Number(state?.bonusHints ?? (state?.tools ? tools.hint-limits.hint : 10)))) : 0;
+  if(!state?.tools)tools.hint+=bonusHints;
+  if(generated && propActive('备用空瓶') && bottles.length<MAX_TOTAL_BOTTLES){
+    bottles.push([]);
+    initialBottles.push([]);
+  }
   let details = Object.assign({ totalMoves:0, levelsCleared:0, perfectLevels:0, hintsUsed:0, undosUsed:0, extraUsed:0, resets:0, sameColorPours:0, maxEfficientStreak:0, efficientStreak:0, maxColors:colorCount, oneEmptyLevels:0 }, state?.details || {});
   let levelStats = Object.assign({ hints:0, undos:0, extra:0, resets:0 }, state?.levelStats || {});
   levelStats.extra = Math.max(Number(levelStats.extra) || 0, bottles.length - baseBottleCount);
@@ -313,6 +323,7 @@ export function createWaterSortGame(state, env) {
       score,
       moves,
       tools:Object.assign({}, tools),
+      ...(bonusHintProp?{bonusHints}:{}),
       details:Object.assign({}, details),
       levelStats:Object.assign({}, levelStats),
       hintMoves:hintMoves.map(move => ({ from:move.from, to:move.to })),
@@ -584,7 +595,7 @@ export function createWaterSortGame(state, env) {
     history = [];
     hintMoves = [];
     levelStats = { hints:0, undos:0, extra:0, resets:0 };
-    tools.hint = limits.hint;
+    tools.hint = limits.hint + bonusHints;
     rememberPuzzle();
     env.speak('level_up');
     draw();
@@ -637,6 +648,7 @@ export function createWaterSortGame(state, env) {
       env.toast('当前没有可以倒水的方案，不扣提示次数；可撤回、加空瓶或重置后再试。');
       return;
     }
+    if(bonusHints>0)bonusHints--;
     tools.hint--;
     details.hintsUsed++;
     levelStats.hints++;

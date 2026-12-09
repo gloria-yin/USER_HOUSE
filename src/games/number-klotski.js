@@ -76,7 +76,7 @@ export function numberKlotskiDistance(board, size) {
   }, 0);
 }
 
-export function createNumberKlotskiBoard(size, random = Math.random) {
+export function createNumberKlotskiBoard(size, random = Math.random, fixedFirstTiles = false) {
   const width = normalizedSize(size);
   const config = NUMBER_KLOTSKI_LEVELS[width];
   const scramble = sampleRandom => {
@@ -84,8 +84,9 @@ export function createNumberKlotskiBoard(size, random = Math.random) {
     let blank = board.length - 1;
     let previousBlank = -1;
     for (let step = 0; step < config.scrambleSteps; step++) {
-      let choices = numberKlotskiMovableIndices(board, width).filter(index => index !== previousBlank);
-      if (!choices.length) choices = numberKlotskiMovableIndices(board, width);
+      const legal=numberKlotskiMovableIndices(board,width).filter(index=>!fixedFirstTiles||index>=2);
+      const forward=legal.filter(index=>index!==previousBlank);
+      const choices=forward.length?forward:legal;
       const sample = Math.max(0, Math.min(.999999999, Number(sampleRandom()) || 0));
       const target = choices[Math.floor(sample * choices.length)];
       previousBlank = blank;
@@ -158,6 +159,8 @@ export function createNumberKlotskiGame(savedState, env) {
   const doc = env.document;
   const win = env.window;
   const root = env.root;
+  const propHas=env.props?.has||(()=>false), propPending=env.props?.pending||(()=>false);
+  const propActive=title=>propHas(title)||propPending(title);
   const size = normalizedSize(savedState?.size || savedState?.choice || savedState?.difficulty);
   const difficulty = size + 'x' + size;
   const config = NUMBER_KLOTSKI_LEVELS[size];
@@ -165,7 +168,7 @@ export function createNumberKlotskiGame(savedState, env) {
   const restored = isValidNumberKlotskiBoard(savedBoard, size)
     && isSolvableNumberKlotskiBoard(savedBoard, size)
     && !isNumberKlotskiSolved(savedBoard, size);
-  let board = restored ? savedBoard : createNumberKlotskiBoard(size);
+  let board = restored ? savedBoard : createNumberKlotskiBoard(size, Math.random, propActive('开局归位'));
   let moves = restored ? Math.max(0, Math.floor(Number(savedState?.moves) || 0)) : 0;
   let elapsedMs = restored ? Math.max(0, Number(savedState?.elapsedMs) || 0) : 0;
   let undoCount = restored ? Math.max(0, Math.floor(Number(savedState?.undoCount) || 0)) : 0;
@@ -315,16 +318,18 @@ export function createNumberKlotskiGame(savedState, env) {
     if (over || destroyed) return;
     syncClock();
     over = true;
-    const score = calculateNumberKlotskiScore(size, moves, elapsedMs);
+    const ratedMoves=Math.max(0,moves-(propActive('步数折扣')?5:0));
+    const score = calculateNumberKlotskiScore(size,ratedMoves,elapsedMs);
     const record = updateBest(score);
-    const efficient = moves <= config.targetMoves;
+    const efficient = ratedMoves <= config.targetMoves;
     const fast = elapsedMs <= config.targetSeconds * 1000;
     const newBest = record.improves && record.hadPrevious;
-    const achievements = numberKlotskiAchievements(size, moves, elapsedMs, newBest);
+    const achievements = numberKlotskiAchievements(size,ratedMoves,elapsedMs,newBest);
     details = Object.assign({}, details, {
       completed:true,
       size,
       moves,
+      ratedMoves,
       forwardMoves:moves,
       undos:undoCount,
       elapsedMs:Math.round(elapsedMs),
@@ -340,7 +345,7 @@ export function createNumberKlotskiGame(savedState, env) {
     if (record.improves && record.hadPrevious) env.speak('record');
     env.setScore(score);
     env.speak('gameover');
-    env.finish('数字华容道完成', '本局分数：' + score + '分（' + size + '×' + size + '），' + moves + '步，用时' + formatTime(elapsedMs) + '，撤回' + undoCount + '次' + (achievements.length ? '，达成：' + achievements.join('、') : ''), { outcome:'score', score }, { score, size, moves, undoCount, elapsedMs:Math.round(elapsedMs), efficient, fast, newBest:details.newBest, achievements, details:Object.assign({}, details) });
+    env.finish('数字华容道完成', '本局分数：' + score + '分（' + size + '×' + size + '），' + moves + '步' + (ratedMoves!==moves?'（评级 '+ratedMoves+' 步）':'') + '，用时' + formatTime(elapsedMs) + '，撤回' + undoCount + '次' + (achievements.length ? '，达成：' + achievements.join('、') : ''), { outcome:'score', score }, { score, size, moves, undoCount, elapsedMs:Math.round(elapsedMs), efficient, fast, newBest:details.newBest, achievements, details:Object.assign({}, details) });
   }
 
   function moveTile(index) {

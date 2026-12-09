@@ -73,7 +73,7 @@ export function flappyBirdHitsPipe(bird, pipe) {
   return overlapsX && (y - hitY <= finiteNumber(pipe.gapTop, 0) || y + hitY >= finiteNumber(pipe.gapBottom, FLAPPY_WORLD.groundY));
 }
 
-export function advanceFlappyState(current, seconds) {
+export function advanceFlappyState(current, seconds, ignorePipes = false) {
   const state = current || {};
   const dt = clampFlappyDelta(seconds);
   const bird = Object.assign({
@@ -102,7 +102,7 @@ export function advanceFlappyState(current, seconds) {
   });
   const alive = bird.y - bird.hitY > 0
     && bird.y + bird.hitY < FLAPPY_WORLD.groundY
-    && !pipes.some(pipe => flappyBirdHitsPipe(bird, pipe));
+    && (ignorePipes || !pipes.some(pipe => flappyBirdHitsPipe(bird, pipe)));
   return Object.assign({}, state, {
     bird,
     pipes,
@@ -282,6 +282,8 @@ export function createFlappyBirdGame(savedState, env) {
   const doc = env.document;
   const win = env.window;
   const root = env.root;
+  const propHas=env.props?.has||(()=>false), propPending=env.props?.pending||(()=>false), propOnce=env.props?.once||(()=>false);
+  const propActive=title=>propHas(title)||propPending(title);
   ensureStyles(doc);
   root.innerHTML = '<div class="wb-flappy-shell"><div class="wb-flappy-top"><div class="wb-flappy-stat"><span>本局</span><b id="wb-flappy-score">0</b></div><div class="wb-flappy-stat"><span>穿管</span><b id="wb-flappy-passed">0</b></div><div class="wb-flappy-stat"><span>节奏</span><b id="wb-flappy-pace">经典</b></div></div><div class="wb-flappy-stage"><canvas class="wb-flappy-canvas" id="wb-flappy-canvas" width="360" height="560" tabindex="0" role="button" aria-label="像素鸟游戏画面，按空格或点击拍翅"></canvas></div><div class="wb-flappy-help"><kbd>SPACE</kbd><span>电脑按空格 · 手机点画面</span></div></div>';
 
@@ -325,6 +327,7 @@ export function createFlappyBirdGame(savedState, env) {
   let lastFrameAt = 0;
   let accumulator = 0;
   let saveElapsed = 0;
+  let invulnerable = Math.max(0, finiteNumber(savedState?.invulnerable,0));
   let visualClock = 0;
   let scorePulse = 0;
   let lastSpokenAt = 0;
@@ -334,6 +337,11 @@ export function createFlappyBirdGame(savedState, env) {
     const previousCenter = previous ? (previous.gapTop + previous.gapBottom) / 2 : undefined;
     const pipe = createFlappyPipe(x, state.score, Math.random, previousCenter);
     pipe.id = nextPipeId++;
+    if(propActive('平稳起步')&&pipe.id<=3){
+      const half=(pipe.gapBottom-pipe.gapTop)/2;
+      const center=FLAPPY_WORLD.height*.45;
+      pipe.gapTop=Math.round(center-half); pipe.gapBottom=Math.round(center+half);
+    }
     state.pipes.push(pipe);
   }
 
@@ -360,6 +368,7 @@ export function createFlappyBirdGame(savedState, env) {
       score:state.score,
       distance:state.distance,
       nextPipeId,
+      invulnerable,
       details:Object.assign({}, details),
     };
   }
@@ -393,7 +402,7 @@ export function createFlappyBirdGame(savedState, env) {
     drawBackground(ctx, state.distance);
     state.pipes.forEach(pipe => drawPipe(ctx, pipe));
     const bob = phase === 'ready' ? Math.sin(visualClock * 4) * 5 : 0;
-    drawBird(ctx, Object.assign({}, state.bird, { y:state.bird.y + bob }), Math.floor(visualClock * 9) % 2 === 0);
+    if(!invulnerable||Math.floor(visualClock*16)%2===0) drawBird(ctx, Object.assign({}, state.bird, { y:state.bird.y + bob }), Math.floor(visualClock * 9) % 2 === 0);
     drawGround(ctx, state.distance);
     drawPixelText(ctx, String(state.score), FLAPPY_WORLD.width / 2, 58, scorePulse > 0 ? 38 : 34);
     if (phase === 'ready') {
@@ -456,7 +465,8 @@ export function createFlappyBirdGame(savedState, env) {
 
   function fixedStep(dt) {
     if (phase !== 'playing' || over) return;
-    state = advanceFlappyState(state, dt);
+    invulnerable=Math.max(0,invulnerable-dt);
+    state = advanceFlappyState(state, dt, invulnerable>0);
     details.survivalSeconds = Math.max(0, finiteNumber(details.survivalSeconds, 0)) + dt;
     const scored = state.scoredPipeIds || [];
     scorePipes(scored);
@@ -465,6 +475,9 @@ export function createFlappyBirdGame(savedState, env) {
     if (saveElapsed >= 1) {
       saveElapsed = 0;
       save(false);
+    }
+    if (!state.alive && collisionReason()==='管道' && propActive('羽毛护体') && propOnce('羽毛护体','rescue')) {
+      state.alive=true; invulnerable=1; save(true); return;
     }
     if (!state.alive) finishGame();
   }

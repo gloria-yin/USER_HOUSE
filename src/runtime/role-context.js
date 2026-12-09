@@ -31,6 +31,19 @@ export function isolatedRole(source = {}, name = '') {
   return role;
 }
 
+export function freshRoleSourceForCard(binding = {}, name = '', options = {}) {
+  return {
+    cardId:String(binding.cardId || ''),
+    cardName:String(binding.cardName || ''),
+    characterAvatar:String(binding.characterAvatar || ''),
+    roleKey:String(options.roleKey || ''),
+    roleUpdatedAt:Number(options.roleUpdatedAt ?? Date.now()),
+    charName:String(name || binding.cardName || ''),
+    userDescSource:'auto',
+    breakLimitPrompt:String(options.breakLimitPrompt || ''),
+  };
+}
+
 export function withRoleContext(shared, role) {
   // Empty role fields are intentional; never inherit another role's defaults.
   return Object.assign({}, shared, isolatedRole(role));

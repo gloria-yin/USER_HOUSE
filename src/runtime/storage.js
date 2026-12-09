@@ -43,7 +43,10 @@ function encodeJSONText(json, options = {}) {
   if (options.compress === false) return json;
   if (json.length < 4096) return json;
   const packed = JSON.stringify({ format:FORMAT, data:LZString.compressToUTF16(json) });
-  return packed.length < json.length * 0.9 ? packed : json;
+  // Any smaller compressed representation is preferable for quota-sensitive
+  // saves. The previous 10% threshold left large role-line/theater bundles
+  // uncompressed even when compression could have kept them within quota.
+  return packed.length < json.length ? packed : json;
 }
 
 export function encodeStoredJSON(value) {
@@ -69,7 +72,22 @@ export function writeStoredJSON(storage, key, value, options = {}) {
   if (previous === json || (previous !== null && cachedDecodedText(previous) === json)) return;
   const raw = encodeJSONText(json, options);
   if (previous === raw) return;
-  storage.setItem(key, raw);
+  try {
+    storage.setItem(key, raw);
+  } catch (error) {
+    // Some browsers count the replacement as a second allocation. If the
+    // new value is no larger than the old one, briefly remove the old value,
+    // write the replacement, and restore it if the write still fails.
+    const quota = error?.name === 'QuotaExceededError' || error?.code === 22 || error?.code === 1014;
+    if (options.atomic || !quota || previous === null || raw.length > previous.length) throw error;
+    try {
+      storage.removeItem(key);
+      storage.setItem(key, raw);
+    } catch (retryError) {
+      try { storage.setItem(key, previous); } catch (_) { /* preserve original error */ }
+      throw retryError;
+    }
+  }
   if (storage.getItem(key) !== raw) throw new Error('Storage verification failed: ' + key);
   if (raw !== json) rememberDecodedText(raw, json);
 }

@@ -151,6 +151,8 @@ export function createZumaGame(state, env) {
   const doc = env.document;
   const win = env.window;
   const root = env.root;
+  const propHas=env.props?.has||(()=>false), propPending=env.props?.pending||(()=>false), propOnce=env.props?.once||(()=>false);
+  const propActive=title=>propHas(title)||propPending(title);
   ensureStyles(doc);
   root.innerHTML = '<div class="wb-zuma-shell"><div class="wb-zuma-top"><div class="wb-zuma-stat"><span>分数</span><b id="wb-zuma-score"></b></div><div class="wb-zuma-stat"><span>珠链</span><b id="wb-zuma-left"></b></div><div class="wb-zuma-stat"><span>速度</span><b id="wb-zuma-speed"></b></div><div class="wb-zuma-stat"><span>最高连锁</span><b id="wb-zuma-combo"></b></div></div><div class="wb-zuma-stage"><canvas class="wb-zuma-canvas" id="wb-zuma-canvas" width="' + WIDTH + '" height="' + HEIGHT + '"></canvas><div class="wb-zuma-banner" id="wb-zuma-banner"></div><button type="button" class="wb-zuma-swap" id="wb-zuma-swap" title="交换当前与下一颗珠子" aria-label="交换当前与下一颗珠子">⇄</button></div><div class="wb-zuma-tools"><button type="button" class="wb-btn wb-zuma-tool" data-tool="bomb"><i>●</i>炸弹 <b id="wb-zuma-bomb"></b></button><button type="button" class="wb-btn wb-zuma-tool" data-tool="slow"><i>◷</i>减速 <b id="wb-zuma-slow"></b></button><button type="button" class="wb-btn wb-zuma-tool" data-tool="rainbow"><i>◆</i>彩虹 <b id="wb-zuma-rainbow"></b></button></div></div>';
 
@@ -176,6 +178,7 @@ export function createZumaGame(state, env) {
   let shot = null;
   let armed = '';
   let slowRemaining = Math.max(0, Number(state?.slowRemaining) || 0);
+  if(state?.slowRemaining==null && propActive('开局减速')) slowRemaining=5000;
   let raf = 0;
   let destroyed = false;
   let lastFrame = 0;
@@ -562,6 +565,9 @@ export function createZumaGame(state, env) {
     }
     updateResolution(delta);
     const front = chain[chain.length - 1];
+    if (front && front.s >= path.length*.9 && propActive('回退护盾') && propOnce('回退护盾','rollback')) {
+      chain.forEach(ball=>{ball.s-=120;}); showBanner('回退护盾生效',700); save(); return;
+    }
     if (front && front.s >= path.length - 150 && !seen.dangerActive) {
       seen.dangerActive = 1;
       details.dangerCount++;

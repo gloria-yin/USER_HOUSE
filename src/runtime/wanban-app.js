@@ -2,12 +2,16 @@ import { getRequestHeaders } from '../../../../../../script.js';
 import { user_avatar as tavernUserAvatar } from '../../../../../personas.js';
 import { yaml } from '../../../../../../lib.js';
 import { EXTENSION_VERSION } from '../core/metadata.js';
+import { GAME_PROP_DEFINITIONS, GAME_PROP_BEHAVIORS, normalizePropQueue, grantGameProp, nextGameProp, consumeGameProp, sellGameProp, gridThreatCells, clearLeastFilledLine, shiftedBomb } from './game-props.js?v=props-4';
+import { mountGachaReference } from './gacha-reference-machine.js?v=5.0.0';
 import { DEFAULT_LINES, PROMPT_TEMPLATES } from './wanban-prompts.js';
-import { NUMBER_KLOTSKI_BEST_STORAGE_KEY, createNumberKlotskiGame, isNumberKlotskiSolved, isSolvableNumberKlotskiBoard } from '../games/number-klotski.js';
+import { NUMBER_KLOTSKI_BEST_STORAGE_KEY, createNumberKlotskiGame, isNumberKlotskiSolved, isSolvableNumberKlotskiBoard } from '../games/number-klotski.js?v=props-4';
+import { createNonogramGame } from '../games/nonogram.js?v=4.3.16';
 import { canSpiderDeal, spiderAutoDealState, spiderCardLayout, spiderDealColumns } from '../games/spider-rules.js?v=4.3.5';
-import { ROLE_DEFAULTS, isolatedRole, withRoleContext, characterCardText } from './role-context.js?v=4.3.5-memory';
+import { ROLE_DEFAULTS, isolatedRole, freshRoleSourceForCard, withRoleContext, characterCardText } from './role-context.js?v=4.3.5-role-switch';
 import { playPetFrames, transferPetFrames, queuePetAppearance } from './pet-animation.js';
-import { decodeStoredJSON, writeStoredJSON, compactLegacyStorage, clearStoredJSONCache } from './storage.js?v=4.3.5';
+import { decodeStoredJSON, writeStoredJSON, compactLegacyStorage, clearStoredJSONCache } from './storage.js?v=4.3.5-content-6';
+import { createContentArchive } from './content-archive.js?v=1';
 import { parsePetInfo, parsePetStoryLines, assertPetInfo } from './pet-info.js';
 import { petStoryMemoryText } from './pet-memory.js';
 import { parseGeneratedJson } from './generated-json.js';
@@ -103,6 +107,7 @@ export async function initWanbanXiaowu(options = {}) {
   const STORAGE_API_PRESETS = SCRIPT_ID + '_apiPresets_v1';
   const STORAGE_WORLD_PRESETS = SCRIPT_ID + '_worldPresets_v1';
   const STORAGE_ROLE_CONTEXTS = SCRIPT_ID + '_roleContexts_v2';
+  const STORAGE_DRAW_THEME = SCRIPT_ID + '_drawTheme_v1';
   const STORAGE_CARD_ROLES = SCRIPT_ID + '_cardRoles_v1';
   const STORAGE_SUMMARIES = SCRIPT_ID + '_summaries_v1';
   const STORAGE_SUMMARY_REQ = SCRIPT_ID + '_summaryReq_v1';
@@ -137,6 +142,8 @@ export async function initWanbanXiaowu(options = {}) {
   let heartModules = null;
   let heartModulePromise = null;
   let currentTab = 'single';
+  let drawTheme = '';
+  let drawThemeLoaded = false;
   let currentGame = null;
   let activeGameController = null;
   let gameStartRequest = 0;
@@ -146,9 +153,9 @@ export async function initWanbanXiaowu(options = {}) {
   let gameIconObserver = null;
   let gameListLoadObserver = null;
   const modularGameFactoryLoaders = {
-    zuma:() => import('../games/zuma.js?v=4.3.5').then(module => module.createZumaGame),
-    watersort:() => import('../games/water-sort.js?v=4.3.5').then(module => module.createWaterSortGame),
-    flappybird:() => import('../games/flappy-bird.js?v=4.3.5').then(module => module.createFlappyBirdGame),
+    zuma:() => import('../games/zuma.js?v=props-4').then(module => module.createZumaGame),
+    watersort:() => import('../games/water-sort.js?v=props-4').then(module => module.createWaterSortGame),
+    flappybird:() => import('../games/flappy-bird.js?v=props-4').then(module => module.createFlappyBirdGame),
   };
   const modularGameFactoryPromises = new Map();
   const decodedGameIconCache = new Map();
@@ -185,6 +192,7 @@ export async function initWanbanXiaowu(options = {}) {
   let gameAccumulatedMs = 0;
   let gameActiveStartedAt = 0;
   let gamePetRewardNextMs = 30 * 60 * 1000;
+  let gachaNextTimeRewardMs = 10 * 60 * 1000;
   let gameDurationRewardTimer = null;
   let randomLineTimer = null;
   let linkLinkTimer = null;
@@ -277,6 +285,8 @@ export async function initWanbanXiaowu(options = {}) {
   const GAME_ICON_BASE = new URL('../../assets/game-icons/', import.meta.url).href;
   const gameCardIcon = filename => GAME_ICON_BASE + filename + '?v=4.3.5';
   const PET_ASSET_BASE = new URL('../../assets/pets/', import.meta.url).href;
+  const PIXEL_LIBRARY_BASE = new URL('../../assets/pixel-art-library/64x64/', import.meta.url).href;
+  const pixelLibraryAsset = relative => PIXEL_LIBRARY_BASE + String(relative || '').split('/').map(encodeURIComponent).join('/');
   const PET_EGG_OPTIONS = Object.freeze([
     { id:'blue', label:'蓝色蛋' },
     { id:'purple', label:'紫色蛋' },
@@ -312,6 +322,8 @@ export async function initWanbanXiaowu(options = {}) {
   const PET_BUTTON_URL = GAME_ICON_BASE + 'pet.png';
   const HEART_CHALLENGE_URL = GAME_ICON_BASE + 'card-zhen.png';
   const FARM_BUTTON_URL = GAME_ICON_BASE + 'farm.png';
+  const GACHA_BUTTON_URL = gameCardIcon('gacha.png');
+  const SMALL_BUDDY_BUTTON_URL = gameCardIcon('small-buddy.png');
   const OLDMAID_CARD_URL = GAME_ICON_BASE + 'oldmaid-card.jpg';
   const OLDMAID_BACK_URL = GAME_ICON_BASE + 'oldmaid-back.jpg';
   const SPIDER_BACK_URL = GAME_ICON_BASE + 'spider-card.png';
@@ -344,6 +356,7 @@ export async function initWanbanXiaowu(options = {}) {
     watersort: { id: 'watersort', name: '倒瓶子', mode: 'single', unit: '分', icon: '瓶', iconImage: gameCardIcon('watersort.png') },
     flappybird: { id: 'flappybird', name: '像素鸟', mode: 'single', unit: '分', icon: '鸟', iconImage: gameCardIcon('flappybird.png') },
     numberklotski: { id: 'numberklotski', name: '数字华容道', mode: 'single', unit: '分', icon: '15', iconImage: gameCardIcon('number-klotski.png') },
+    nonogram: { id: 'nonogram', name: '数织', mode: 'single', unit: '分', icon: '▦', iconImage: gameCardIcon('nonogram.png') },
     ludo: { id: 'ludo', name: '双人飞行棋', mode: 'double', unit: '胜', icon: '✈', iconImage: gameCardIcon('ludo.jpg') },
     guessnumber: { id: 'guessnumber', name: '猜数字', mode: 'double', unit: '胜', icon: '1234', iconImage: gameCardIcon('guessnumber.jpg') },
     wordguess: { id: 'wordguess', name: '我说你猜', mode: 'double', unit: '胜', icon: '谜', iconImage: gameCardIcon('wordguess.jpg') },
@@ -359,6 +372,90 @@ export async function initWanbanXiaowu(options = {}) {
     westernchess: { id: 'westernchess', name: '国际象棋', mode: 'double', unit: '胜', icon: '♛', iconImage: gameCardIcon('western_chess.png') },
     chinesechess: { id: 'chinesechess', name: '中国象棋', mode: 'double', unit: '胜', icon: '象', iconImage: gameCardIcon('chinese_chess.png') }
   };
+
+  // 抽抽乐拥有独立主题覆盖状态；选择后覆盖整个玩伴小屋的视觉类，但不改写设置里的 theme 值。
+  const DRAW_THEME_META = Object.freeze({
+    candy: {
+      label:'糖果邮局', short:'清甜卡通', kicker:'甜点已装袋', subtitle:'把抽抽乐布置成一间寄出甜味的小邮局。', icon:'🍬', className:'candy',
+      hint:'轻盈、明亮、像一张贴着糖纸邮票的明信片。',
+      picks:[
+        ['烘焙甜点/bluecarrot-food--donut_pink.png','草莓甜甜圈','今日甜度：粉色高光'],
+        ['烘焙甜点/bluecarrot-food--cake_short.png','小蛋糕','适合放进祝福信封'],
+        ['烘焙甜点/bluecarrot-food--croissant.png','可颂','刚刚烤好的好心情'],
+        ['烘焙甜点/bluecarrot-food--pie_braided.png','编织果派','把耐心编成一圈圈'],
+      ],
+    },
+    market: {
+      label:'复古杂货铺', short:'细腻复古', kicker:'今日货架', subtitle:'把抽抽乐布置成一间有木架和手写标签的杂货铺。', icon:'🧺', className:'market',
+      hint:'暖木色、纸标签和细节丰富的像素小物，适合收集与赠礼。',
+      picks:[
+        ['烘焙甜点/bluecarrot-food--pancakes_03.png','蜂蜜松饼','柜台推荐：慢慢吃'],
+        ['水果蔬菜/bluecarrot-food--dragonfruit_02.png','火龙果','鲜果区的亮色'],
+        ['家居杂货/jetrel-props--ceramic-cup.png','陶瓷杯','店主留给你的热饮'],
+        ['家居杂货/jetrel-props--open-book.png','打开的书','翻到一页旧故事'],
+      ],
+    },
+    botanical: {
+      label:'四季植物图鉴', short:'彩色植物', kicker:'今日生长记录', subtitle:'把抽抽乐布置成一本带压花和色卡的植物观察册。', icon:'🌿', className:'botanical',
+      hint:'素材库当前以水果蔬菜和绿色小物承担植物语义；后续加入花朵图时可直接替换卡片资源。',
+      picks:[
+        ['水果蔬菜/bluecarrot-food--kale_01.png','羽衣甘蓝','耐心长成的绿意'],
+        ['水果蔬菜/bluecarrot-food--asparagus_02.png','嫩芦笋','春天刚冒出的尖尖'],
+        ['水果蔬菜/bluecarrot-food--grapes_red_01.png','红葡萄','秋日色卡：暖红'],
+        ['水果蔬菜/bluecarrot-food--kiwi_03.png','猕猴桃','切开之后的绿色圆环'],
+      ],
+    },
+    pet: {
+      label:'萌宠照相馆', short:'圆润萌宠', kicker:'今日来访者', subtitle:'把抽抽乐布置成一间有相框和贴纸的萌宠照相馆。', icon:'📷', className:'pet',
+      hint:'轻量、圆润、适合宠物房间；素材只做访客和贴纸，不抢当前宠物的主视觉。',
+      picks:[
+        ['动物萌宠/hoanglam-animals--chubby-orange-cat.png','橘猫访客','今天想在窗边晒太阳'],
+        ['动物萌宠/hoanglam-animals--sleepy-corgi.png','困困柯基','拍照前先打了个哈欠'],
+        ['动物萌宠/hoanglam-animals--green-frog.png','小青蛙','带来一枚湿漉漉的叶子'],
+        ['动物萌宠/hoanglam-animals--little-raccoon.png','小浣熊','相册里最会整理的一位'],
+      ],
+    },
+    fantasy: {
+      label:'星夜精灵图鉴', short:'幻想小精灵', kicker:'未知灵息', subtitle:'把抽抽乐布置成一卷记录星夜精灵的魔法图鉴。', icon:'✦', className:'fantasy',
+      hint:'轻 RPG 图鉴风：稀有感来自边框、章节和短描述，而不是满屏发光。',
+      picks:[
+        ['幻想生物/tuxemon-creatures--001-rockitten.png','Rockitten','岩石边缘会蹭出一点火星'],
+        ['幻想生物/tuxemon-creatures--010-lambert.png','Lambert','长耳朵会收集月光'],
+        ['幻想生物/tuxemon-creatures--023-dollfin.png','Dollfin','水面下藏着一条小路'],
+        ['幻想生物/tuxemon-creatures--028-frondly.png','Frondly','森林里最会打招呼的叶片'],
+      ],
+    },
+    cottage: {
+      label:'小屋整理日', short:'温馨家居', kicker:'房间里的小发现', subtitle:'把抽抽乐布置成一间有木窗、便签和生活小物的小屋。', icon:'⌂', className:'cottage',
+      hint:'留白、暖木和小物件；每一处像素装饰都像一件可以安放的生活细节。',
+      picks:[
+        ['家居杂货/jetrel-props--blue-book.png','蓝色书本','放在书桌左手边'],
+        ['家居杂货/jetrel-props--candle-holder.png','烛台','夜里只点一小会儿'],
+        ['家居杂货/jetrel-props--crystal-ball.png','水晶球','窗边的安静装饰'],
+        ['家居杂货/jetrel-props--green-bottle.png','绿色小瓶','柜子里的一点秘密'],
+      ],
+    },
+    aquarium: {
+      label:'海盐水族馆', short:'蓝绿水岸', kicker:'今日潮汐', subtitle:'把抽抽乐布置成一座有玻璃水波和气泡的海盐水族馆。', icon:'◌', className:'aquarium',
+      hint:'额外扩展风格：用蓝绿、玻璃和水波纹承接鱼类与水生精灵素材。',
+      picks:[
+        ['动物萌宠/hoanglam-animals--clownfish.png','小丑鱼','珊瑚旁的橙色问候'],
+        ['动物萌宠/hoanglam-animals--swimming-koi-fish.png','锦鲤','带来一片顺流而下的好运'],
+        ['动物萌宠/hoanglam-animals--blue-whale-spouting.png','小鲸鱼','远处喷起一朵云'],
+        ['幻想生物/tuxemon-creatures--024-bigfin.png','Bigfin','水下图鉴的蓝色页签'],
+      ],
+    },
+    moon: {
+      label:'午夜唱片屋', short:'月下收藏', kicker:'深夜播放中', subtitle:'把抽抽乐布置成一间有黑胶唱片和夜光小物的深夜收藏室。', icon:'☾', className:'moon',
+      hint:'额外扩展风格：将深色夜景、书本、瓶子和幻想生物组合成安静的深夜收藏室。',
+      picks:[
+        ['家居杂货/jetrel-props--small-vial.png','小玻璃瓶','里面装着一点蓝色夜光'],
+        ['家居杂货/jetrel-props--standing-book.png','竖放的书','唱片声停下后再翻一页'],
+        ['家居杂货/jetrel-props--rose-bottle.png','玫瑰瓶','今晚的封面色是暗红'],
+        ['幻想生物/tuxemon-creatures--035-vamporm.png','Vamporm','只在唱片转到最后一圈时出现'],
+      ],
+    },
+  });
 
   const DEFAULT_SETTINGS = {
     companion: false,
@@ -429,6 +526,7 @@ export async function initWanbanXiaowu(options = {}) {
     snake: '用方向键或手机方向按钮控制蛇吃食物。每吃一次会变长，后期速度会更快；撞墙或撞到自己就结束。',
     game2048: '上下左右滑动数字块，相同数字相撞会合并。正常版为4×4，爽玩版为6×6且最终分数减半；数字可继续合成到65536。',
     numberklotski: '经典数字滑块解谜。开局选择4×4、5×5或6×6，把空格上下左右相邻的数字滑入空格，最终按从左到右、从上到下的升序排列，空格回到右下角即可完成。每张棋盘都由完成局面经过合法移动打乱，保证可解；没有关卡、失败或倒计时。计分公式为“基础分＋低步数奖励＋速度奖励”：4×4为1600＋max(0,120－步数)×6＋min(600,max(0,300－用时秒数)×2)；5×5为3200＋max(0,300－步数)×7＋min(1200,max(0,600－用时秒数)×2)；6×6为6000＋max(0,650－步数)×8＋min(2400,max(0,1200－用时秒数)×2)。下方可撤回最近200步，撤回不减少已计步数；重新打乱会在确认后清空本局步数和用时。',
+    nonogram: '数织（Nonogram/Picross）是根据行列线索还原图案的逻辑填格游戏。每个数字是一组连续黑格的长度，行从左到右，列从上到下，两组之间至少隔一格。0表示整行或整列为空。点击格子填黑，再点一次清空。电脑上也可以右键标×。每局最多提示5次，每次涂满并锁定答案中的一个黑格，扣1分。黑格符合全部线索时自动结算。简单5×5、中等8×8、困难10×10。',
     watermelon: '选择落点投放水果，相同水果碰到会合成更大的水果。水果堆超过顶部警戒线时结束。',
     memory: '翻开两张牌，图案相同就配对成功。全部配对完成后按步数和分数结算。',
     jump: '按住蓄力，松开跳跃。落到下一个平台得分，越靠近中心越好；没落上平台就结束。',
@@ -503,6 +601,11 @@ export async function initWanbanXiaowu(options = {}) {
       { id:'5x5', title:'5×5', sub:'1–24，进阶挑战', multiplier:1, size:5 },
       { id:'6x6', title:'6×6', sub:'1–35，高阶挑战', multiplier:1, size:6 }
     ],
+    nonogram: [
+      { id:'easy', title:'简单', sub:'5×5，随机入门题', multiplier:1, size:5 },
+      { id:'medium', title:'中等', sub:'8×8，随机进阶题', multiplier:1.35, size:8 },
+      { id:'hard', title:'困难', sub:'10×10，随机挑战题', multiplier:1.8, size:10 }
+    ],
     gomoku: [
       { id:'normal', title:'普通模式', sub:'可通关的正常关卡', multiplier:1 },
       { id:'endless', title:'无尽模式', sub:'一直玩就会一直爽！', multiplier:1 }
@@ -550,6 +653,7 @@ export async function initWanbanXiaowu(options = {}) {
     snake: { start:'贪吃蛇开局。', turn:'贪吃蛇转向。', close_call:'蛇头接近墙体或自身，差点失败。', speed_up:'贪吃蛇吃到更多食物后速度提高；分数越高，蛇移动越快，对话可以提到速度越来越快、反应时间变短、转向更紧张。', eat_1:'贪吃蛇吃到第1个食物。', eat_5:'贪吃蛇累计吃到5个食物，蛇身变长，速度开始更有压力。', eat_10:'贪吃蛇累计吃到10个食物，分数升高，蛇速明显更快。', eat_20:'贪吃蛇累计吃到20个食物，高分阶段蛇速很快，路线和反应都更紧张。', record:'单人游戏刷新历史最高分。', gameover:'贪吃蛇撞墙或撞到自己，本局结束。', random:'观看贪吃蛇时的碎碎念。' },
     game2048: { start:'2048开局。', move:'玩家滑动并移动数字块。', stuck:'棋盘空位很少，局面拥挤。', tile_64:'棋盘首次合成64数字块。', tile_128:'棋盘首次合成128数字块。', tile_256:'棋盘首次合成256数字块。', tile_512:'棋盘首次合成512数字块。', tile_1024:'棋盘首次合成1024数字块；从1024开始角色应明显惊讶。', tile_2048:'棋盘首次合成2048数字块；角色比1024更惊讶、更兴奋。', tile_big:'棋盘合成了超过2048的特别大的数字；不要说具体合成到多少。', record:'单人游戏刷新历史最高分。', gameover:'2048棋盘刚被数字块占满。', random:'观看2048时的碎碎念。' },
     numberklotski: { start:'数字华容道开局，保证可解的数字棋盘已经打乱。', resume:'玩家继续上次未完成的数字华容道。', move:'玩家完成一次合法数字滑动。', good_start:'玩家在开局12步内明显缩短了数字到目标位置的总距离。', progress_25:'至少四分之一数字已经回到正确位置。', progress_50:'至少一半数字已经回到正确位置。', progress_75:'至少四分之三数字已经回到正确位置。', near_finish:'数字华容道只剩不超过3个数字尚未归位。', wrong:'玩家点击了不与空格相邻、无法移动的数字。', stuck:'玩家移动后连续45秒没有推进棋盘。', undo:'玩家撤回了上一步棋盘状态。', record:'数字华容道刷新历史最高分。', gameover:'全部数字恢复升序且空格回到右下角，数字华容道完成。', random:'观看玩家整理数字华容道时的碎碎念。' },
+    nonogram: { start:'数织开局，玩家根据行列数字提示还原随机图案。', fill:'玩家填入或清空一个黑格。', mark:'玩家标记一个空格。', complete:'玩家按行列提示完成数织图案。', record:'数织刷新历史最高分。', random:'观看玩家根据数字提示还原数织图案时的碎碎念。' },
     watermelon: { start:'合成大西瓜开局。', aim:'玩家长按瞄准水果落点。', drop_edge:'水果贴近边缘落下。', merge_2:'合成到较小水果。', merge_4:'合成到中级水果。', merge_6:'合成到偏大的水果。', merge_7:'合成到接近大西瓜的大水果。', near_top:'水果堆接近顶部警戒线。', watermelon:'成功合成大西瓜。', record:'单人游戏刷新历史最高分。', gameover:'水果堆快要超过顶部警戒线。', random:'观看合成大西瓜时的碎碎念。' },
     memory: { start:'翻牌记忆开局，4×4牌面扣住。', first_flip:'玩家翻开本局第一张牌。', match:'玩家翻开的两张牌成功配对并消除。', miss:'玩家翻开的两张牌没有配对。', combo:'玩家连续成功配对。', half:'玩家已经完成一半配对。', record:'玩家以更少步数或更高分刷新记录。', gameover:'翻牌记忆只剩最后一对牌未配对。', random:'观看翻牌记忆时的碎碎念。' },
     jump: { start:'跳一跳开局，玩家站在第一个平台上。', charge:'玩家按住屏幕开始蓄力。', jump:'玩家松手起跳。', perfect:'玩家落在平台中心附近。', land:'玩家成功落到下一个平台。', score_10:'跳一跳达到10分。', score_20:'跳一跳达到20分。', score_30:'跳一跳达到30分。', score_40:'跳一跳达到40分。', score_50_plus:'跳一跳达到50分，且50分以上每10分触发一次。', record:'跳一跳刷新历史最高分。', gameover:'玩家松手时就能判断本次不会落上平台，起跳前触发。', random:'观看跳一跳时的碎碎念。' },
@@ -638,7 +742,32 @@ export async function initWanbanXiaowu(options = {}) {
     };
     patchChildren(element, template.content);
   }
-  function loadJSON(key, fallback) { try { const v = localStorage.getItem(key); return v ? decodeStoredJSON(v) : fallback; } catch(e) { console.warn('[玩伴小屋] saved data read failed:', key, e); return fallback; } }
+  const contentArchive = createContentArchive({
+    openDatabase:(...args) => indexedDB.open(...args),
+    getStorage:() => localStorage,
+    warn:error => console.warn('[玩伴小屋] 内容数据库暂不可用:', error),
+  });
+  const generatedContentKeys = new Set([STORAGE_ROLE_LINES, STORAGE_THEATERS, STORAGE_WORD_GUESS_BANK]);
+  function loadJSON(key, fallback) {
+    if (contentArchive.archived.has(key)) return contentArchive.archived.get(key);
+    try { const v = localStorage.getItem(key); return v ? decodeStoredJSON(v) : fallback; }
+    catch(e) { console.warn('[玩伴小屋] saved data read failed:', key, e); return fallback; }
+  }
+  const generatedContentForWrite = key => safeObject(contentArchive.drafts.get(key) ?? loadJSON(key, {}));
+  async function saveGeneratedContent(build, options) {
+    let written;
+    try {
+      await contentArchive.write(() => (written = build()), options);
+      if (Object.hasOwn(written, STORAGE_ROLE_LINES)) roleLinesCache = written[STORAGE_ROLE_LINES];
+      if (Object.hasOwn(written, STORAGE_THEATERS)) theaterCache = written[STORAGE_THEATERS];
+      for (const key of Object.keys(written)) clearStorageFailure(key);
+      return true;
+    } catch (error) {
+      lastStorageWriteError = (error?.message || '浏览器拒绝写入') + (options?.keepDraft === false ? '' : '。本次结果暂存于当前页面，可在设置中导出备份。');
+      console.warn('[玩伴小屋] generated content save failed:', error);
+      return false;
+    }
+  }
   function clearStorageFailure(key) {
     const pending = pendingStorageRetries.get(key);
     if (pending?.timer != null) getHostWindow().clearTimeout(pending.timer);
@@ -752,6 +881,7 @@ export async function initWanbanXiaowu(options = {}) {
     return value;
   }
   function getTheaterCache() {
+    if (contentArchive.archived.has(STORAGE_THEATERS)) return safeObject(contentArchive.archived.get(STORAGE_THEATERS));
     if (!theaterCache) theaterCache = safeObject(loadJSON(STORAGE_THEATERS, {}));
     return theaterCache;
   }
@@ -772,6 +902,13 @@ export async function initWanbanXiaowu(options = {}) {
     const current = settings();
     const changed = Object.keys(next || {}).some(key => current[key] !== next[key]);
     return changed ? setSettings(next, options) : current;
+  }
+  function currentDrawThemeOverride() {
+    // 抽抽乐主题只允许使用设置页主题；旧版本独立主题存储立即作废。
+    try { localStorage.removeItem(STORAGE_DRAW_THEME); } catch (_) {}
+    drawTheme = '';
+    drawThemeLoaded = true;
+    return '';
   }
   function currentTheme() {
     if (!settingsCache) settings();
@@ -1000,13 +1137,9 @@ export async function initWanbanXiaowu(options = {}) {
     return true;
   }
   function roleLines() {
+    if (contentArchive.archived.has(STORAGE_ROLE_LINES)) return safeObject(contentArchive.archived.get(STORAGE_ROLE_LINES));
     if (!roleLinesCache) roleLinesCache = safeObject(loadJSON(STORAGE_ROLE_LINES, {}));
     return roleLinesCache;
-  }
-  function saveRoleLines(v) {
-    if (!saveJSON(STORAGE_ROLE_LINES, v)) return false;
-    roleLinesCache = safeObject(v);
-    return true;
   }
   function linePresetSelection() {
     if (!linePresetSelectionCache) linePresetSelectionCache = safeObject(loadJSON(STORAGE_LINE_PRESET_SELECTION, {}));
@@ -1035,20 +1168,22 @@ export async function initWanbanXiaowu(options = {}) {
   function roleLineSetForName(game, roleName, preset) { const all = roleLines(); const scope = all[roleLineScopeForName(game, roleName)] || {}; return scope[normalizePresetName(preset || roleName)] || null; }
 	  function activeLineSet(game) { return Object.assign({}, DEFAULT_LINES[game] || {}, roleLineSet(game) || {}); }
   function presetNamesForGame(game) { const scope = roleLines()[roleLineScope(game)] || {}; const names = Object.keys(scope).filter(Boolean).concat(roleNamesForLineStorage()); const current = normalizePresetName(companionRoleKey()); if (!names.includes(current)) names.unshift(current); return Array.from(new Set(names.map(normalizePresetName).filter(Boolean))); }
-  function saveRoleLineSet(game, preset, data) { const all = roleLines(); const scopeKey = roleLineScope(game); if (!all[scopeKey]) all[scopeKey] = {}; all[scopeKey][normalizePresetName(preset)] = data; saveRoleLines(all); }
-  function saveRoleLineSetForName(game, roleName, preset, data) {
-    const previous = roleLines();
+  function saveRoleLineSetForName(game, roleName, preset, data, wordBank) {
+    if (!validLineSet(game, data)) return false;
     const scopeKey = roleLineScopeForName(game, roleName);
     const presetName = normalizePresetName(preset || roleName);
-    const next = Object.assign({}, previous, { [scopeKey]:Object.assign({}, previous[scopeKey] || {}, { [presetName]:data }) });
-    if (!saveRoleLines(next)) return false;
-    const saved = safeObject(safeObject(loadJSON(STORAGE_ROLE_LINES, {}))[scopeKey])[presetName];
-    if (validLineSet(game, saved) && JSON.stringify(saved) === JSON.stringify(data)) return true;
-    saveRoleLines(previous);
-    lastStorageWriteError = '语录写入后读回校验失败';
-    return false;
+    return saveGeneratedContent(() => {
+      const previous = generatedContentForWrite(STORAGE_ROLE_LINES);
+      const next = { ...previous, [scopeKey]:{ ...previous[scopeKey], [presetName]:data } };
+      const entries = { [STORAGE_ROLE_LINES]:next };
+      if (wordBank?.length) {
+        const raw = contentArchive.drafts.get(STORAGE_WORD_GUESS_BANK) ?? loadJSON(STORAGE_WORD_GUESS_BANK, {});
+        const banks = Array.isArray(raw) ? { [companionRoleKey()]:raw } : safeObject(raw);
+        entries[STORAGE_WORD_GUESS_BANK] = { ...banks, [normalizePresetName(roleName)]:wordBank };
+      }
+      return entries;
+    });
   }
-  function saveTheaterCache() { return saveJSON(STORAGE_THEATERS, getTheaterCache()); }
   function roleNamesForLineStorage() { const names = [companionRoleKey(), ...Object.keys(roleContexts())]; worldPresets().forEach(x => { if (x) names.push(roleKeyOf(x)); }); Object.keys(roleLines()).forEach(k => { const name = String(k).split('::')[0]; if (name) names.push(name); }); return Array.from(new Set(names.map(normalizePresetName).filter(Boolean))); }
   function validLineSet(game, set) {
     if (!set || typeof set !== 'object' || Array.isArray(set)) return false;
@@ -1231,7 +1366,8 @@ export async function initWanbanXiaowu(options = {}) {
     return role;
   }
   function useCurrentCardRole() {
-    const role = defaultRoleForCard(currentHostCharacter());
+    const current = currentHostCharacter();
+    const role = defaultRoleForCard(current) || (current ? freshRoleForCard(current) : null);
     if (role) activateCompanionRole(role);
     else setSettings({ companionRolePinned:false, lastHostCardId:characterCardId(currentHostCharacter()) });
     return role;
@@ -1250,28 +1386,39 @@ export async function initWanbanXiaowu(options = {}) {
       .concat(worldPresets()).find(role => role.charName === name && characterCardId(cardForRole(role)) === cardId) || null;
   }
   function newRoleKey() { return 'role_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9); }
+  function freshRoleForCard(card, options = {}) {
+    const name = normalizePresetName(characterNameValue(card) || hostRoleName() || '{{char}}');
+    const cardId = characterCardId(card);
+    return freshRoleSourceForCard(roleBindingForCard(card), name, {
+      roleKey:roleKeyOf(roleForCardAndName(cardId, name)) || newRoleKey(),
+      roleUpdatedAt:Date.now(),
+      breakLimitPrompt:options.breakLimitPrompt || ''
+    });
+  }
   function copyRoleGeneratedContent(sourceKey, targetKey) {
     if (!sourceKey || sourceKey === targetKey) return true;
-    const lines = roleLines();
-    const theaters = Object.assign({}, getTheaterCache());
-    const bank = loadJSON(STORAGE_WORD_GUESS_BANK, {});
-    const prefix = sourceKey + '::';
-    Object.entries(lines).forEach(([key, value]) => {
-      if (!key.startsWith(prefix)) return;
-      const target = targetKey + key.slice(sourceKey.length);
-      const presets = Object.assign({}, value);
-      if (presets[sourceKey]) { presets[targetKey] = presets[sourceKey]; delete presets[sourceKey]; }
-      lines[target] = Object.assign(presets, lines[target] || {});
+    return saveGeneratedContent(() => {
+      const lines = { ...generatedContentForWrite(STORAGE_ROLE_LINES) };
+      const theaters = { ...generatedContentForWrite(STORAGE_THEATERS) };
+      const bank = generatedContentForWrite(STORAGE_WORD_GUESS_BANK);
+      const prefix = sourceKey + '::';
+      const entries = {};
+      Object.entries(lines).forEach(([key, value]) => {
+        if (!key.startsWith(prefix)) return;
+        const target = targetKey + key.slice(sourceKey.length);
+        const presets = { ...value };
+        if (presets[sourceKey]) { presets[targetKey] = presets[sourceKey]; delete presets[sourceKey]; }
+        lines[target] = { ...presets, ...lines[target] };
+        entries[STORAGE_ROLE_LINES] = lines;
+      });
+      Object.entries(theaters).forEach(([key, value]) => {
+        if (!key.startsWith(prefix)) return;
+        const target = targetKey + key.slice(sourceKey.length);
+        if (!theaters[target]) { theaters[target] = value; entries[STORAGE_THEATERS] = theaters; }
+      });
+      if (bank[sourceKey] && !bank[targetKey]) entries[STORAGE_WORD_GUESS_BANK] = { ...bank, [targetKey]:bank[sourceKey] };
+      return entries;
     });
-    Object.entries(theaters).forEach(([key, value]) => {
-      if (!key.startsWith(prefix)) return;
-      const target = targetKey + key.slice(sourceKey.length);
-      if (!theaters[target]) theaters[target] = value;
-    });
-    if (!saveRoleLines(lines) || !saveJSON(STORAGE_THEATERS, theaters)) return false;
-    theaterCache = theaters;
-    return Array.isArray(bank) || !bank[sourceKey] || bank[targetKey]
-      ? true : saveWordGuessBank(bank[sourceKey], targetKey);
   }
   function saveWorldPresets(v, options) {
     const previous = worldPresets();
@@ -1435,12 +1582,10 @@ export async function initWanbanXiaowu(options = {}) {
       || hasLegacyFullCardSnapshot(cfg)
     );
     if (!hostRoleChanged && !liveCardChanged) return false;
-    const source = hostRoleChanged ? defaultRoleForCard(current) : savedRole(companionRoleKey());
-    if (!source) {
-      setSettings({ lastHostCardId:cardId }, { deferWrite:true });
-      return false;
-    }
-    const snapshot = captureRoleContext(source, source.charName || source.name);
+    const source = hostRoleChanged
+      ? (defaultRoleForCard(current) || freshRoleForCard(current))
+      : (savedRole(companionRoleKey()) || freshRoleForCard(current));
+    const snapshot = captureRoleContext(source, source.charName || source.name, hostRoleChanged ? current : undefined);
     snapshot.roleKey = roleKeyOf(source);
     if (hostRoleChanged) activateCompanionRole(snapshot, { captured:true, deferWrites:true });
     else {
@@ -1843,6 +1988,7 @@ export async function initWanbanXiaowu(options = {}) {
     if ((forceActive || isGameOnlineActive()) && gameActiveStartedAt) {
       gameAccumulatedMs += Math.max(0, Date.now() - gameActiveStartedAt);
       gameActiveStartedAt = Date.now();
+      while (gameAccumulatedMs >= gachaNextTimeRewardMs) { try { gachaTimedPoint(); } catch (_) {} gachaNextTimeRewardMs += 10 * 60 * 1000; }
       applyTimedGameRewards(gameAccumulatedMs || 0);
     } else if (gameStarted && !gamePaused) {
       gameActiveStartedAt = isGameSurfaceVisible() ? Date.now() : 0;
@@ -1865,6 +2011,7 @@ export async function initWanbanXiaowu(options = {}) {
     const extra = game === currentGame ? { lineEvents:currentRoundLineEvents.slice(-120), roleContext:currentRoundRoleContext, progressRecordId:currentRoundProgressRecordId || prev.progressRecordId || '' } : {};
     progressSaveCache[game] = Object.assign({}, state || {}, extra, {
       initialized:true,
+      ...(game === currentGame ? {gachaProp:snapshotGameProp()} : {}),
       savedAt:Date.now(),
       startedAt:(state && state.startedAt) || prev.startedAt || gameStartAt || Date.now(),
       durationMs:game === currentGame ? currentGameDurationMs() : (state && state.durationMs) || prev.durationMs || 0,
@@ -1907,30 +2054,20 @@ export async function initWanbanXiaowu(options = {}) {
     const arr = raw && raw[role];
     return Array.isArray(arr) ? arr : [];
   }
-  function saveWordGuessBank(arr, roleName) {
-    const raw = loadJSON(STORAGE_WORD_GUESS_BANK, {});
-    const role = normalizePresetName(roleName || companionRoleKey());
-    const bank = Array.isArray(arr) ? arr : [];
-    const store = Object.assign({}, Array.isArray(raw) ? {} : safeObject(raw), { [role]:bank });
-    if (!saveJSON(STORAGE_WORD_GUESS_BANK, store)) return false;
-    const saved = safeObject(loadJSON(STORAGE_WORD_GUESS_BANK, {}))[role];
-    if (JSON.stringify(saved) === JSON.stringify(bank)) return true;
-    saveJSON(STORAGE_WORD_GUESS_BANK, raw);
-    lastStorageWriteError = '题库写入后读回校验失败';
-    return false;
-  }
   function wordGuessBankSource() {
-    const v = localStorage.getItem(STORAGE_WORD_GUESS_BANK_SOURCE);
-    return v === 'default' ? 'default' : 'role';
+    try {
+      const value = localStorage.getItem(STORAGE_WORD_GUESS_BANK_SOURCE);
+      return value === 'default' || value === '"default"' ? 'default' : 'role';
+    } catch (_) { return 'role'; }
   }
   function saveWordGuessBankSource(v) {
-    localStorage.setItem(STORAGE_WORD_GUESS_BANK_SOURCE, v === 'default' ? 'default' : 'role');
+    saveJSON(STORAGE_WORD_GUESS_BANK_SOURCE, v === 'default' ? 'default' : 'role');
   }
   function wordGuessBankFilter() {
-    return localStorage.getItem(STORAGE_WORD_GUESS_BANK_FILTER) || '';
+    try { return localStorage.getItem(STORAGE_WORD_GUESS_BANK_FILTER) || ''; } catch (_) { return ''; }
   }
   function saveWordGuessBankFilter(v) {
-    localStorage.setItem(STORAGE_WORD_GUESS_BANK_FILTER, String(v || '').trim());
+    try { localStorage.setItem(STORAGE_WORD_GUESS_BANK_FILTER, String(v || '').trim()); } catch (_) {}
   }
   function selectedWordGuessRoleName() {
     const select = qs('#wb-line-preset-select');
@@ -1987,8 +2124,10 @@ export async function initWanbanXiaowu(options = {}) {
     return shuffleArray(filterWordGuessBank(bank, filterText).slice()).slice(0, Math.max(1, count || 5));
   }
   function hasPlayableProgress(game, state) {
+    if (state?.initialized && state.gachaProp?.committed && !state.gachaProp.canceled && !state.over) return true;
     if (!state) return false;
     if (game === 'sudoku') return isValidSudokuProgressState(state);
+    if (game === 'nonogram') return Array.isArray(state.cells) && state.cells.some(value => Number(value) !== 0) && !state.over;
     if (game === 'numberklotski') {
       const size = Math.max(4, Math.min(6, Number(state.size || String(state.choice || state.difficulty || '').match(/[456]/)?.[0]) || 4));
       return Array.isArray(state.board) && state.board.length === size * size
@@ -2399,6 +2538,7 @@ export async function initWanbanXiaowu(options = {}) {
     if (game === 'watersort') return '进度已保存：累计总分 ' + score + '分，当前第' + Math.max(1, Number(state?.level) || 1) + '关。';
     if (game === 'flappybird') return '进度已保存：当前' + score + '分，已穿过' + Math.max(0, Number(state?.details?.pipesPassed) || score) + '组管道。';
     if (game === 'numberklotski') return '进度已保存：' + Math.max(4, Math.min(6, Number(state?.size) || 4)) + '×' + Math.max(4, Math.min(6, Number(state?.size) || 4)) + '，已移动' + Math.max(0, Number(state?.moves) || 0) + '步。';
+    if (game === 'nonogram') return '进度已保存：' + Math.max(4, Math.min(10, Number(state?.size) || 5)) + '×' + Math.max(4, Math.min(10, Number(state?.size) || 5)) + '，已填黑' + Math.max(0, Number(state?.details?.filled || state?.filled || 0)) + '格。';
     return '中途退出，当前进度已保存' + (score ? '；当前分数：' + score + '分' : '') + '。';
   }
   function recordInterruptedGame(game, options) {
@@ -2505,6 +2645,7 @@ export async function initWanbanXiaowu(options = {}) {
     if (game === 'minesweeper') return ['时间','用时','胜负','分数','排对雷','陪伴者','日志','操作'];
     if (game === 'shuerte') return ['时间','用时','分数','尺寸','错误','最高连击','陪伴者','日志','操作'];
     if (game === 'numberklotski') return ['时间','用时','分数','尺寸','步数','撤回','陪伴者','日志','操作'];
+    if (game === 'nonogram') return ['时间','用时','分数','尺寸','填黑','标空','陪伴者','日志','操作'];
     if (game === 'uyangle') return ['时间','用时','分数','打乱次数','移出次数','陪伴者','日志','操作'];
     if (game === 'popstar') return ['时间','用时','分数','模式','关卡','剩余','陪伴者','日志','操作'];
     if (game === 'paopao') return ['时间','用时','分数','发射','下压','陪伴者','日志','操作'];
@@ -2530,6 +2671,7 @@ export async function initWanbanXiaowu(options = {}) {
     if (game === 'minesweeper') return base.concat([minesweeperOutcomeText(r), singleRecordPoints(r), String(extractNumber(r?.scoreText || '', /排对\s*(\d+)\s*个雷/, 0)), recordCompanionDisplay(r)]);
     if (game === 'shuerte') return base.concat([singleRecordPoints(r), String(r?.details?.size || extractNumber(r?.scoreText || '', /(\d+)×\d+/, 0)), String(r?.details?.wrong || extractNumber(r?.scoreText || '', /错误\s*(\d+)\s*次/, 0)), String(r?.details?.maxCombo || 0), recordCompanionDisplay(r)]);
     if (game === 'numberklotski') return base.concat([singleRecordPoints(r), String(r?.details?.size || extractNumber(r?.scoreText || '', /(\d+)×\d+/, 4)) + '×' + String(r?.details?.size || extractNumber(r?.scoreText || '', /(\d+)×\d+/, 4)), String(r?.details?.moves ?? extractNumber(r?.scoreText || '', /(\d+)\s*步/, 0)), String(r?.details?.undos ?? extractNumber(r?.scoreText || '', /撤回\s*(\d+)\s*次/, 0)), recordCompanionDisplay(r)]);
+    if (game === 'nonogram') return base.concat([singleRecordPoints(r), String(r?.details?.size || extractNumber(r?.scoreText || '', /(\d+)×\d+/, 0)) + '×' + String(r?.details?.size || extractNumber(r?.scoreText || '', /(\d+)×\d+/, 0)), String(r?.details?.filled || extractNumber(r?.scoreText || '', /填黑\s*(\d+)\//, 0)), String(r?.details?.marks || 0), recordCompanionDisplay(r)]);
     if (game === 'uyangle') return base.concat([singleRecordPoints(r), String(extractNumber(r?.scoreText || '', /打乱\s*(\d+)\s*次/, 0)), String(extractNumber(r?.scoreText || '', /移出\s*(\d+)\s*次/, 0)), recordCompanionDisplay(r)]);
     if (game === 'popstar') return base.concat([singleRecordPoints(r), String((r?.choice || r?.difficulty || r?.details?.mode) === 'hard' ? '困难模式' : '简单模式'), String(r?.details?.level || extractNumber(r?.scoreText || '', /第\s*(\d+)\s*关/, 1)), String(r?.details?.remainingAtEnd ?? extractNumber(r?.scoreText || '', /剩余\s*(\d+)\s*个/, 0)), recordCompanionDisplay(r)]);
     if (game === 'paopao') return base.concat([singleRecordPoints(r), String(r?.details?.shots || extractNumber(r?.scoreText || '', /发射\s*(\d+)\s*次/, 0)), String(r?.details?.pushes || extractNumber(r?.scoreText || '', /下压\s*(\d+)\s*行/, 0)), recordCompanionDisplay(r)]);
@@ -2563,6 +2705,7 @@ export async function initWanbanXiaowu(options = {}) {
     if (game === 'minesweeper') return '字段说明：胜负是user的扫雷结果；排对雷表示插旗位置确实是雷的数量；成功时用时越短分数越高，失败时按已排对雷和已翻开安全格给少量分。';
     if (game === 'shuerte') return '字段说明：舒尔特方格是按顺序寻找数字的专注力游戏；尺寸表示本局选择的4×4、5×5或6×6关卡；错误是点到非目标数字次数；最高连击表示连续正确点击的最大次数。';
     if (game === 'numberklotski') return '字段说明：数字华容道是无关卡、无失败和无倒计时的滑块解谜；尺寸表示4×4、5×5或6×6棋盘；步数只累计向前的合法滑动，撤回不会减少步数；分数由难度基础分、低步数奖励和快速完成奖励组成。';
+    if (game === 'nonogram') return '字段说明：数织根据行列数字提示还原连续黑格图案；尺寸表示5×5、8×8或10×10；填黑表示填入黑格的结果，标空表示使用×辅助排除的次数；本局没有道具。';
     if (game === 'uyangle') return '字段说明：U了个U是三消叠牌小游戏；分数由用时和打乱次数共同计算，用时越短、打乱越少，分数越高。';
     if (game === 'screw') return '字段说明：拧螺丝是颜色盒子收集和玻璃层级解谜；普通模式分数由用时、候补槽压力和增加盒子次数共同计算；无尽模式失败时按当前盒子数量结算倍率，盒子越少倍率越高。';
     if (game === 'popstar') return '字段说明：消灭星星是10×10连通消除游戏；一次消除n个星星得分n×n×5，并对8个以上大块追加奖励；困难模式每关有步数限制，消除和使用道具都会消耗步数；简单模式没有步数限制，可以一直消到没有可消除组合；结算时累计分数达到关卡目标进入下一关。';
@@ -2618,6 +2761,7 @@ export async function initWanbanXiaowu(options = {}) {
     if (game === 'minesweeper') return '结果：' + (d.won ? '成功' : '失败') + '；插旗数量：' + (d.flags || 0) + '；排对的雷：' + (d.correctFlags || 0) + '个；未插旗扫雷数量：' + (d.unflaggedMines || 0) + '个；踩雷时已开格子：' + (d.openedAtBlast || d.openedSafe || 0) + '格；犹豫次数：' + (d.hesitations || 0) + '次；数字试探成功次数：' + (d.chordSuccesses || 0) + '次；不确定试探成功次数：' + (d.riskyChordSuccesses || 0) + '次。';
     if (game === 'shuerte') return '尺寸：' + (d.size || 0) + '×' + (d.size || 0) + (d.noFade ? '（盲点）' : '') + '；最终分数：' + (d.score || singleRecordPoints(rec)) + '分；用时：' + ((d.durationMs || 0) / 1000).toFixed(2) + '秒；正确点击：' + (d.correct || 0) + '次；错误点击：' + (d.wrong || 0) + '次；最高连击：' + (d.maxCombo || 0) + '；提示/聚焦/重排：' + (d.hintUsed || 0) + '/' + (d.focusUsed || 0) + '/' + (d.shuffleUsed || 0) + '次；平均反应：' + ((d.avgReactionMs || 0) / 1000).toFixed(2) + '秒。';
     if (game === 'numberklotski') return '尺寸：' + (d.size || 4) + '×' + (d.size || 4) + '；最终分数：' + (d.score || singleRecordPoints(rec)) + '分；有效滑动：' + (d.moves || d.forwardMoves || 0) + '步；撤回：' + (d.undos || 0) + '次；无法移动的误点：' + (d.wrongClicks || 0) + '次；完成用时：' + ((d.elapsedMs || 0) / 1000).toFixed(1) + '秒；最高归位进度：' + (d.progressPeak || 100) + '%；低步数完成：' + (d.efficient ? '是' : '否') + '；快速完成：' + (d.fast ? '是' : '否') + '；刷新本尺寸最佳：' + (d.newBest ? '是' : '否') + '；达成成就：' + (Array.isArray(d.achievements) && d.achievements.length ? d.achievements.join('、') : '无') + '。';
+    if (game === 'nonogram') return '尺寸：' + (d.size || 0) + '×' + (d.size || 0) + '；难度：' + (d.difficulty || '未记录') + '；最终分数：' + (d.score || singleRecordPoints(rec)) + '分；填黑：' + (d.filled || 0) + '/' + (d.totalFilled || 0) + '；标空：' + (d.marks || 0) + '次；完成：' + (d.completed ? '是' : '否') + '。';
     if (game === 'screw') return (d.endless ? '模式：无尽模式；收纳盒子：' + (d.matches || Math.floor((d.packed || 0) / 3) || 0) + '个；结算盒子数：' + (d.endlessBoxCount || (3 + (d.addBoxUses || 0))) + '个；基础分：' + (d.endlessBaseScore == null ? '未记录' : d.endlessBaseScore) + '；结算倍率：×' + (d.endlessScoreMultiplier || '未记录') + '；' : '结果：' + (d.completed ? '成功' : '失败') + '；最终进度：' + (d.progress || 0) + '%；打包次数：' + (d.matches || Math.floor((d.packed || 0) / 3) || 0) + '次；') + '候补槽最大占用：' + (d.maxTray || 0) + '格；候补槽填满5个次数：' + (d.trayFullCount || d.trayFourCount || 0) + '次；使用增加盒子次数：' + (d.addBoxUses || 0) + '次；被遮挡螺丝点击次数：' + (d.blocked || 0) + '次；掉落玻璃数量：' + (d.fallen || 0) + '块。';
     if (game === 'popstar') return '模式：' + (d.mode === 'easy' ? '简单模式' : d.mode === 'hard' ? '困难模式' : '未记录') + '；最终关卡：第' + (d.level || 1) + '关；最终分数：' + (d.score || 0) + '分；消除星星总数：' + (d.removedTotal || 0) + '个；高分方块统计：5个' + (d.highClears?.['5'] || 0) + '次，6个' + (d.highClears?.['6'] || 0) + '次，7个' + (d.highClears?.['7'] || 0) + '次，8个及以上' + (d.highClears?.['8plus'] || 0) + '次；大块额外奖励：' + (d.bigBonusTotal || 0) + '分；余步奖励：' + (d.unusedMoveBonusTotal || 0) + '分；命悬一线次数：' + (d.clutchCount || 0) + '次；连消高分次数：' + (d.highComboCount || 0) + '次；连续高分消除最大次数：' + (d.maxHighStreak || 0) + '次；使用打乱：' + (d.shuffleUsed || 0) + '次；使用单消：' + (d.singleUsed || 0) + '次；剩余方块统计：' + finalCountText(d.remainingCounts, '剩余') + '；竟然全部消除：' + (d.clearAllCount || 0) + '次。';
     if (game === 'paopao') return '最终分数：' + (d.score || singleRecordPoints(rec)) + '分；发射：' + (d.shots || 0) + '次；下压：' + (d.pushes || 0) + '行；主动消除：' + (d.cleared || 0) + '个；悬空掉落：' + (d.dropTotal || 0) + '个；接近警戒线：' + (d.dangerCount || 0) + '次；炸弹使用：' + (d.bombUsed || 0) + '次；炸弹低收益：' + (d.bombBad ? '是' : '否') + '；连续高分最大次数：' + (d.maxHighStreak || 0) + '次；竟然全部消除：' + (d.clearAllCount || 0) + '次。';
@@ -2844,6 +2988,14 @@ export async function initWanbanXiaowu(options = {}) {
         'klotski_persistence：长线坚持小剧场。完成用时达到20分钟。',
         'record：破纪录小剧场。刷新数字华容道历史最高分或本尺寸最佳步数。',
         'normal：普通小剧场。根据尺寸、步数、用时、撤回和误点自然复盘。',
+        '如果同一局同时满足多个特殊小剧场，会在满足条件的类型里等概率随机选择一个。'
+      ].join('\n');
+      if (game === 'nonogram') return [
+        'nonogram_fast：快速还原小剧场。中等或困难难度在限定时间一半以内完成。',
+        'nonogram_mark：排除法小剧场。标记至少10个空格后完成，重点写user先排除再填黑的细致过程。',
+        'record：破纪录小剧场。刷新数织历史最高分。',
+        'long_run：单局持续20分钟以上。',
+        'normal：普通小剧场。根据尺寸、正确填黑、错误、标空和用时自然复盘。',
         '如果同一局同时满足多个特殊小剧场，会在满足条件的类型里等概率随机选择一个。'
       ].join('\n');
       if (game === 'minesweeper') return [
@@ -3088,6 +3240,16 @@ export async function initWanbanXiaowu(options = {}) {
       if (durationMs >= 1200000) candidates.push('long_run');
       return candidates.length ? candidates[Math.floor(Math.random() * candidates.length)] : '';
     }
+    if (game === 'nonogram') {
+      const d = meta.details || meta;
+      const size = Number(d.size || meta.size || 0);
+      const limit = size <= 5 ? 150 : size <= 8 ? 300 : 480;
+      if (d.completed && Number(d.elapsedMs || durationMs) / 1000 <= limit / 2 && size >= 8) candidates.push('nonogram_fast');
+      if (d.completed && Number(d.marks || 0) >= 10) candidates.push('nonogram_mark');
+      if (recordBroken) candidates.push('record');
+      if (!candidates.length && durationMs >= 1200000) candidates.push('long_run');
+      return candidates.length ? candidates[Math.floor(Math.random() * candidates.length)] : '';
+    }
     if (game === 'numberklotski') {
       const d = meta.details || meta;
       if (d.efficient) candidates.push('klotski_efficient');
@@ -3260,6 +3422,8 @@ export async function initWanbanXiaowu(options = {}) {
       ,klotski_master: '高阶棋盘小剧场'
       ,klotski_undo: '反复推演小剧场'
       ,klotski_persistence: '长线坚持小剧场'
+      ,nonogram_fast: '快速还原小剧场'
+      ,nonogram_mark: '排除法小剧场'
       ,screw_regret: '遗憾小剧场'
       ,screw_success: '成功小剧场'
       ,screw_fail: '失败小剧场'
@@ -3453,7 +3617,7 @@ export async function initWanbanXiaowu(options = {}) {
   }
 	  function themeClass(value) {
 	    const t = value || currentTheme();
-	    return ({ day:'wb-day', arcade:'wb-arcade', night:'wb-night', spring:'wb-spring', cyber:'wb-cyber', mono:'wb-mono', card:'wb-cardtheater', tavern:'wb-tavern' })[t] || 'wb-day';
+	    return ({ day:'wb-day', arcade:'wb-arcade', night:'wb-night', spring:'wb-spring', cyber:'wb-cyber', mono:'wb-mono', card:'wb-cardtheater', tavern:'wb-tavern', candy:'wb-candy', market:'wb-market', botanical:'wb-botanical', pet:'wb-pettheme', fantasy:'wb-fantasy', cottage:'wb-cottage', aquarium:'wb-aquarium', moon:'wb-moon' })[t] || 'wb-day';
 	  }
 	  function clearTavernThemeVars(root) {
 	    if (!root) return;
@@ -3547,7 +3711,7 @@ export async function initWanbanXiaowu(options = {}) {
 		        return false;
 		      }
 		    }
-		    return t === 'night' || t === 'cyber' || t === 'card';
+	    return t === 'night' || t === 'cyber' || t === 'card' || t === 'fantasy' || t === 'moon';
 		  }
 	  function canvasThemePalette() {
 	    const t = currentTheme();
@@ -3565,6 +3729,14 @@ export async function initWanbanXiaowu(options = {}) {
     else if (t === 'cyber') value = { top:'#101A1D', mid:'#14201B', bottom:'#0D1512', pattern:'rgba(241,232,91,.07)', grid:'rgba(25,211,197,.18)', border:'rgba(241,232,91,.34)', text:'#F6F5DE' };
     else if (t === 'card') value = { top:'#18070A', mid:'#10080A', bottom:'#070304', pattern:'rgba(245,201,104,.06)', grid:'rgba(245,201,104,.16)', border:'rgba(245,201,104,.42)', text:'#F8EFE7' };
     else if (t === 'night') value = { top:'#1b1020', mid:'#211426', bottom:'#120b17', pattern:'rgba(244,194,215,.04)', grid:'rgba(244,194,215,.12)', border:'rgba(244,194,215,.16)', text:'#f7dce7' };
+    else if (t === 'candy') value = { top:'#fffefa', mid:'#ffe9e5', bottom:'#fff7f4', pattern:'rgba(228,125,142,.07)', grid:'rgba(228,125,142,.18)', border:'rgba(228,125,142,.36)', text:'#493b46' };
+    else if (t === 'market') value = { top:'#fff8e9', mid:'#e8d3ae', bottom:'#f1e6d2', pattern:'rgba(169,92,60,.07)', grid:'rgba(169,92,60,.18)', border:'rgba(169,92,60,.36)', text:'#4e382a' };
+    else if (t === 'botanical') value = { top:'#fffef7', mid:'#e7f0d8', bottom:'#f4f1e8', pattern:'rgba(113,155,97,.07)', grid:'rgba(113,155,97,.18)', border:'rgba(113,155,97,.34)', text:'#3f493c' };
+    else if (t === 'pet') value = { top:'#fcfeff', mid:'#dceef8', bottom:'#eef6fb', pattern:'rgba(94,159,193,.07)', grid:'rgba(94,159,193,.18)', border:'rgba(94,159,193,.34)', text:'#3f4350' };
+    else if (t === 'fantasy') value = { top:'#24204a', mid:'#302b5b', bottom:'#171632', pattern:'rgba(199,163,255,.08)', grid:'rgba(110,214,209,.18)', border:'rgba(199,163,255,.42)', text:'#eee8ff' };
+    else if (t === 'cottage') value = { top:'#fffaf2', mid:'#ead8bd', bottom:'#f5eee4', pattern:'rgba(168,111,78,.07)', grid:'rgba(168,111,78,.18)', border:'rgba(168,111,78,.35)', text:'#4d3d32' };
+    else if (t === 'aquarium') value = { top:'#f8fffe', mid:'#cceeea', bottom:'#e8f7f5', pattern:'rgba(32,143,154,.07)', grid:'rgba(32,143,154,.18)', border:'rgba(32,143,154,.34)', text:'#173d4a' };
+    else if (t === 'moon') value = { top:'#211f31', mid:'#302b43', bottom:'#141521', pattern:'rgba(141,168,219,.06)', grid:'rgba(194,135,168,.18)', border:'rgba(194,135,168,.36)', text:'#eee9f3' };
     else value = { top:'#fff1f5', mid:'#fde7ee', bottom:'#f8dce7', pattern:'rgba(216,112,147,.045)', grid:'rgba(174,82,115,.14)', border:'rgba(174,82,115,.18)', text:'#6f5b45' };
     canvasPaletteCache = { theme:t, value };
     return value;
@@ -3919,6 +4091,7 @@ export async function initWanbanXiaowu(options = {}) {
     return guardedSave;
   }
   function stopGame(options) {
+    gamePropInputCleanup();
     gameStartRequest += 1;
     stopHeartChallenge();
     cancelGameEntryPrompt();
@@ -4105,9 +4278,14 @@ export async function initWanbanXiaowu(options = {}) {
   function petIsSpecialCompanion() { return petRuntimeMode === 'test' || petCaretakerIsShen(petFullActiveCaretaker()); }
   function petCaretakerMatchesRole(caretaker, role) {
     if (petCaretakerIsShen(caretaker) || petCaretakerIsShen(role)) return petCaretakerIsShen(caretaker) && petCaretakerIsShen(role);
-    if (caretaker.roleKey && role.roleKey) return caretaker.roleKey === role.roleKey;
+    const bothBound = caretaker.roleKey && role.roleKey;
+    if (bothBound) {
+      if (caretaker.roleKey === role.roleKey) return true;
+      if (savedRole(caretaker.roleKey)) return false;
+    }
     const oldCardId = caretaker.cardId || characterCardId(cardForRole(caretaker));
     const cardId = role.cardId || characterCardId(cardForRole(role));
+    if (bothBound && (!oldCardId || !cardId)) return false;
     return (caretaker.name || caretaker.charName) === (role.name || role.charName) && (!oldCardId || !cardId || oldCardId === cardId);
   }
   const PET_MAIN_TRIGGERS = [
@@ -4233,10 +4411,12 @@ export async function initWanbanXiaowu(options = {}) {
     return data;
   }
   function savePetFullData(data) {
-    if (!saveJSON(STORAGE_PET_FULL, Object.assign(defaultPetFullData(), data || {}))) {
-      throw new Error('宠物存档写入失败：' + lastStorageWriteError);
-    }
-    petFullDataCache = Object.assign(defaultPetFullData(), data || {});
+    const next = Object.assign(defaultPetFullData(), data || {});
+    // Keep the current journey usable even when the browser refuses a write.
+    // The next save/retry can persist this in-memory snapshot later.
+    const saved = saveJSON(STORAGE_PET_FULL, next, { suppressWarning:true });
+    petFullDataCache = next;
+    if (!saved) { warnStorageFailure(); return false; }
     return true;
   }
   function petFullActiveCaretaker(data) {
@@ -4674,14 +4854,30 @@ export async function initWanbanXiaowu(options = {}) {
     return true;
   }
   function petFullCaretakerOptions() {
-    const names = Array.from(new Set([companionRoleKey(), ...Object.keys(roleContexts()), ...worldPresets().map(roleKeyOf)]));
-    return names.filter(Boolean).map(name => {
-      const cfg = rolePromptConfig(name);
-      return Object.assign({ name:cfg.charName, worldIndex:-1 }, isolatedRole(cfg), {
-        avatarUrl:roleAvatarUrl(name, cfg),
-        worldText:selectedWorldText(cfg) || cfg.worldText || ''
-      });
+    const current = currentHostCharacter();
+    const currentRole = current ? (defaultRoleForCard(current) || freshRoleForCard(current)) : null;
+    const names = Array.from(new Set([currentRole?.roleKey, companionRoleKey(), ...Object.keys(roleContexts()), ...worldPresets().map(roleKeyOf)]));
+    const out = [];
+    names.filter(Boolean).forEach(name => {
+      try {
+        const cfg = currentRole && (name === currentRole.roleKey || name === currentRole.charName)
+          ? currentRole : rolePromptConfig(name);
+        const option = Object.assign({ name:cfg.charName || name, worldIndex:-1 }, isolatedRole(cfg), {
+          roleKey:cfg.roleKey || name,
+          cardId:cfg.cardId || (currentRole && name === currentRole.roleKey ? currentRole.cardId : ''),
+          avatarUrl:roleAvatarUrl(name, cfg),
+          worldText:selectedWorldText(cfg) || cfg.worldText || ''
+        });
+        if (!out.some(item => petCaretakerMatchesRole(item, option))) out.push(option);
+      } catch (error) {
+        // The host card remains selectable when its saved role snapshot is missing.
+        if (current && String(name) === String(currentRole?.roleKey || companionRoleKey())) {
+          const fallback = freshRoleForCard(current);
+          out.push(Object.assign({}, fallback, { name:fallback.charName, worldIndex:-1 }));
+        }
+      }
     });
+    return out;
   }
   function petFullEnsureCaretaker(opt) {
     const data = petFullData();
@@ -6032,9 +6228,9 @@ export async function initWanbanXiaowu(options = {}) {
     if (confirmPetGenerationLeave(closePopupShell)) return;
     const doc = getHostDocument();
     const shell = qs('#' + SHELL_ID, doc);
-    if (shell) { shell.classList.remove('wb-shell-visible'); shell.style.display = 'none'; }
+    if (shell) { shell.classList.remove('wb-shell-visible', 'wb-draw-room-open', 'wb-intimacy-room-open'); shell.style.display = 'none'; }
     const p = qs('#' + POPUP_ID, doc);
-    if (p) p.style.display = 'none';
+    if (p) { p.classList.remove('wb-draw-room-open', 'wb-intimacy-room-open'); p.style.display = 'none'; }
     try { activeGameController?.pause?.(); } catch(e) {}
     gamePaused = true;
     gameStartRequest += 1;
@@ -6076,15 +6272,83 @@ export async function initWanbanXiaowu(options = {}) {
 	    if (!p) return;
 	    applySelectedFont();
 	    const theme = themeClass();
-	    p.className = theme + (currentGame ? ' wb-playing' : '') + ' wb-tab-' + (currentTab || 'single');
+	    const drawRoomOpen = p.classList.contains('wb-draw-room-open');
+    const intimacyRoomOpen = p.classList.contains('wb-intimacy-room-open');
+    p.className = theme + (currentGame ? ' wb-playing' : '') + ' wb-tab-' + (currentTab || 'single') + (intimacyRoomOpen ? ' wb-intimacy-room-open' : '') + (drawRoomOpen ? ' wb-draw-room-open' : '');
 	    applyTavernThemeVars(p);
+	    syncThemePixelDecor(p);
 	  }
+  function syncThemePixelDecor(root) {
+    const scenery = qs('.wb-theme-scenery', root);
+    if (!scenery) return;
+    const active = currentDrawThemeOverride();
+    const meta = active && DRAW_THEME_META[active];
+    scenery.hidden = !meta;
+    const doc = root.ownerDocument || getHostDocument();
+    const previous = root.dataset.wbThemeDecor || '';
+    if (!meta) {
+      if (previous) qsa('.wb-theme-card-pixel, .wb-theme-section-pixel', root).forEach(node => node.remove());
+      root.dataset.wbThemeDecor = '';
+      root.style.removeProperty('--wb-theme-pixel-url');
+      root.style.removeProperty('--wb-theme-pixel-url-2');
+      root.style.removeProperty('--wb-theme-pixel-url-3');
+      return;
+    }
+    qsa('.wb-theme-card-pixel, .wb-theme-section-pixel', root).forEach(node => node.remove());
+    qsa('img', scenery).forEach((img, index) => {
+      const item = meta.picks[index % meta.picks.length];
+      const src = pixelLibraryAsset(item[0]);
+      if (img.src !== src) img.src = src;
+      img.alt = item[1];
+    });
+    // A theme gets a deliberate art placement plan rather than a sticker on
+    // every card. The card index is stable for the rendered game directory;
+    // CSS then turns the selected image into that theme's physical object.
+    const artSlots = {
+      candy:[0],
+      market:[0,1,2],
+      botanical:[0,2],
+      pet:[0,1,2],
+      fantasy:[0,1,2],
+      cottage:[0,2],
+      aquarium:[0,1,2],
+      moon:[0,1,2],
+    }[active] || [0];
+    qsa('.wb-game-card', root).forEach((card, index) => {
+      if (!artSlots.includes(index % 3)) return;
+      const item = meta.picks[(index + 1) % meta.picks.length];
+      const img = doc.createElement('img');
+      img.className = 'wb-theme-card-pixel';
+      img.src = pixelLibraryAsset(item[0]);
+      img.alt = '';
+      img.setAttribute('aria-hidden', 'true');
+      img.decoding = 'async';
+      card.appendChild(img);
+    });
+    qsa('.wb-section-title', root).forEach((title, index) => {
+      const item = meta.picks[(index + 1) % meta.picks.length];
+      const img = doc.createElement('img');
+      img.className = 'wb-theme-section-pixel';
+      img.src = pixelLibraryAsset(item[0]);
+      img.alt = '';
+      img.setAttribute('aria-hidden', 'true');
+      img.decoding = 'async';
+      title.appendChild(img);
+    });
+    scenery.dataset.theme = active;
+    root.dataset.wbThemeDecor = active;
+    root.style.setProperty('--wb-theme-pixel-url', 'url("' + pixelLibraryAsset(meta.picks[0][0]) + '")');
+    root.style.setProperty('--wb-theme-pixel-url-2', 'url("' + pixelLibraryAsset(meta.picks[1 % meta.picks.length][0]) + '")');
+    root.style.setProperty('--wb-theme-pixel-url-3', 'url("' + pixelLibraryAsset(meta.picks[2 % meta.picks.length][0]) + '")');
+  }
   function ensurePopupFrame(p) {
-    if (qs('.wb-head', p) && qs('#wb-body', p)) return;
+    if (qs('.wb-head', p) && qs('#wb-body', p)) {
+      return;
+    }
     const singleCount = Object.values(GAME_META).filter(g => g.mode === 'single').length;
     const doubleCount = Object.values(GAME_META).filter(g => g.mode === 'double').length;
     const countBadge = n => '<span class="wb-tab-count">' + esc(n) + '</span>';
-    p.innerHTML = '<div class="wb-head"><div class="wb-title">玩伴小屋</div><div class="wb-tabs"><button class="wb-tab" data-tab="single">单人游戏' + countBadge(singleCount) + '</button><button class="wb-tab" data-tab="double">双人游戏' + countBadge(doubleCount) + '</button><button class="wb-tab" data-tab="intimacy">亲密互动' + countBadge(1) + '</button><button class="wb-tab" data-tab="settings">设置</button></div><div class="wb-head-meta" aria-label="当前版本 V' + esc(EXTENSION_VERSION) + '，本游戏发布者 Gloria"><span><i>当前版本</i>V' + esc(EXTENSION_VERSION) + '</span><span><i>发布者</i>Gloria</span></div><button class="wb-iconbtn" id="wb-close" title="关闭">×</button></div><div class="wb-body" id="wb-body"></div>';
+    p.innerHTML = '<div class="wb-head"><div class="wb-title">玩伴小屋</div><div class="wb-tabs"><button class="wb-tab" data-tab="single">单人游戏' + countBadge(singleCount) + '</button><button class="wb-tab" data-tab="double">双人游戏' + countBadge(doubleCount) + '</button><button class="wb-tab" data-tab="intimacy">亲密互动' + countBadge(5) + '</button><button class="wb-tab" data-tab="settings">设置</button></div><div class="wb-head-meta" aria-label="当前版本 V' + esc(EXTENSION_VERSION) + '，本游戏发布者 Gloria"><span><i>当前版本</i>V' + esc(EXTENSION_VERSION) + '</span><span><i>发布者</i>Gloria</span></div><button class="wb-iconbtn" id="wb-close" title="关闭">×</button></div><div class="wb-body" id="wb-body"></div>';
     qsa('.wb-tab', p).forEach(b => {
       b.onclick = () => switchMainTab(b.dataset.tab);
     });
@@ -6100,6 +6364,12 @@ export async function initWanbanXiaowu(options = {}) {
     removePopupModalMasks();
     currentGame = null;
     currentTab = nextTab;
+    if (nextTab !== 'intimacy') {
+      const popup = qs('#' + POPUP_ID);
+      const shell = qs('#' + SHELL_ID);
+      popup?.classList.remove('wb-draw-room-open', 'wb-intimacy-room-open');
+      shell?.classList.remove('wb-draw-room-open', 'wb-intimacy-room-open');
+    }
     if (swipeAnimation) mainSwipeAnimation = swipeAnimation;
     scheduleWindowStateSave(currentTab, '');
     render();
@@ -6119,6 +6389,7 @@ export async function initWanbanXiaowu(options = {}) {
     qsa('.wb-tab', p).forEach(b => b.classList.toggle('active', b.dataset.tab === currentTab));
     try {
       if (currentGame) renderGame(currentGame); else if (currentTab === 'settings') renderSettings(); else if (currentTab === 'intimacy') renderIntimacy(); else renderSelect(currentTab);
+      syncThemePixelDecor(p);
       if (settings().petDesktopEnabled) syncFloatingBall();
       applyMainSwipeAnimation();
       bindMainSwipe();
@@ -6167,8 +6438,314 @@ export async function initWanbanXiaowu(options = {}) {
     };
   }
 
+  function drawThemeInfo(id = drawTheme) {
+    return DRAW_THEME_META[id] || null;
+  }
+
+  const DRAW_SETTINGS_THEME_META = Object.freeze({
+    tavern: { label:'跟随酒馆美化主题', short:'酒馆主题', icon:'⌘' },
+    day: { label:'梦幻掌机', short:'日间主题', icon:'◈' },
+    arcade: { label:'晴日信箱', short:'日间主题', icon:'✉' },
+    spring: { label:'春野物语', short:'日间主题', icon:'✿' },
+    mono: { label:'黑白像素', short:'日间主题', icon:'▦' },
+    night: { label:'霓虹游戏舱', short:'夜间主题', icon:'◒' },
+    cyber: { label:'赛博街机', short:'夜间主题', icon:'⌁' },
+    card: { label:'红黑牌剧场', short:'夜间主题', icon:'♠' },
+  });
+
+  function drawSettingsThemeInfo() {
+    const key = settingsCache?.theme || settings()?.theme || 'day';
+    return DRAW_SETTINGS_THEME_META[key] || DRAW_SETTINGS_THEME_META.day;
+  }
+
+  function saveDrawTheme(id) {
+    drawTheme = DRAW_THEME_META[id] ? id : '';
+    drawThemeLoaded = true;
+    canvasPaletteCache = null;
+    saveJSON(STORAGE_DRAW_THEME, drawTheme, { suppressWarning:true });
+  }
+
+  function clearDrawThemeOverride() {
+    drawTheme = '';
+    drawThemeLoaded = true;
+    canvasPaletteCache = null;
+    try { localStorage.removeItem(STORAGE_DRAW_THEME); } catch (e) { /* ignore unavailable storage */ }
+  }
+
+  function drawAssetHTML(item, className = '') {
+    const [asset, label] = item || ['', ''];
+    return '<img class="wb-draw-pixel ' + esc(className) + '" src="' + esc(pixelLibraryAsset(asset)) + '" alt="' + esc(label) + '" loading="lazy">';
+  }
+
+  function openDrawLottery() {
+    clearPetTimers();
+    renderDrawThemeRoom();
+  }
+
+  function openDrawThemeChooser() {
+    const body = qs('#wb-body');
+    const host = qs('#' + POPUP_ID);
+    if (!body || !host || qs('.wb-draw-theme-mask', host)) return;
+    const active = currentDrawThemeOverride();
+    const cards = Object.entries(DRAW_THEME_META).map(([id, meta]) => {
+      const first = meta.picks[0];
+      return '<button class="wb-draw-theme-option ' + (id === active ? 'selected' : '') + ' wb-draw-theme-' + esc(meta.className) + '" type="button" data-draw-theme-choice="' + esc(id) + '">'
+        + '<span class="wb-draw-theme-option-art">' + drawAssetHTML(first, 'wb-draw-theme-pixel') + '<i>' + esc(meta.icon) + '</i></span>'
+        + '<span class="wb-draw-theme-option-copy"><b>' + esc(meta.label) + '</b><small>' + esc(meta.short) + '</small><em>' + esc(meta.hint) + '</em></span>'
+        + (id === active ? '<strong class="wb-draw-theme-current">当前 · 再点取消</strong>' : '')
+        + '</button>';
+    }).join('');
+    const mask = host.ownerDocument.createElement('div');
+    mask.className = 'wb-modal-mask ' + themeClass() + ' wb-draw-theme-mask ' + (active ? 'wb-draw-theme-' + esc(drawThemeInfo(active).className) : 'wb-draw-theme-settings');
+    mask.innerHTML = '<div class="wb-draw-theme-dialog" role="dialog" aria-modal="true" aria-labelledby="wb-draw-theme-title">'
+      + '<div class="wb-draw-theme-dialog-head"><div><span class="wb-draw-eyebrow">DRAW STYLE ROOM</span><h3 id="wb-draw-theme-title">选择抽抽乐主题</h3><p>选择后会立即替换整个玩伴小屋的颜色、面板、按钮、边框和像素装饰；不会改写设置里的主题值。</p></div><button class="wb-draw-close" type="button" aria-label="关闭主题选择">×</button></div>'
+      + '<div class="wb-draw-theme-grid">' + cards + '</div>'
+      + '<div class="wb-draw-theme-foot"><span>共 ' + Object.keys(DRAW_THEME_META).length + ' 套 · 选择后整个玩伴小屋立即换装</span><div class="wb-draw-theme-foot-actions"><button class="wb-draw-small-btn" type="button" data-draw-theme-reset>恢复设置主题</button><button class="wb-draw-small-btn" type="button" data-draw-theme-close>返回抽抽乐</button></div></div>'
+      + '</div>';
+    host.appendChild(mask);
+    appendModalMask(mask);
+    const close = () => mask.remove();
+    qs('.wb-draw-close', mask).onclick = close;
+    qs('[data-draw-theme-close]', mask).onclick = close;
+    qs('[data-draw-theme-reset]', mask).onclick = () => {
+      mask.remove();
+      clearDrawThemeOverride();
+      syncPopupModeClass();
+      renderDrawThemeRoom();
+      toast('已恢复设置中的主题');
+    };
+    qsa('[data-draw-theme-choice]', mask).forEach(button => {
+      button.onclick = () => {
+        mask.remove();
+        const next = button.dataset.drawThemeChoice;
+        if (next === currentDrawThemeOverride()) {
+          clearDrawThemeOverride();
+          syncPopupModeClass();
+          renderDrawThemeRoom();
+          toast('已取消抽抽乐主题，恢复设置中的主题');
+          return;
+        }
+        saveDrawTheme(next);
+        syncPopupModeClass();
+        renderDrawThemeRoom();
+        toast('整个玩伴小屋已切换为「' + drawThemeInfo().label + '」主题');
+      };
+    });
+    mask.onclick = event => { if (event.target === mask) close(); };
+  }
+
+  const STORAGE_GACHA = SCRIPT_ID + '_gacha_v1';
+  const GACHA_CATALOG = Object.freeze({"动物萌宠":["hoanglam-animals--blue-whale-spouting.png","hoanglam-animals--brown-alpaca.png","hoanglam-animals--buffalo.png","hoanglam-animals--chubby-bumblebee.png","hoanglam-animals--chubby-orange-cat.png","hoanglam-animals--clownfish.png","hoanglam-animals--green-frog.png","hoanglam-animals--green-serpent-coiled.png","hoanglam-animals--little-bee.png","hoanglam-animals--little-brown-owl.png"],"家居杂货":["jetrel-props--blue-book.png","jetrel-props--bread-loaf.png","jetrel-props--candle-holder.png","jetrel-props--ceramic-cup.png","jetrel-props--crystal-ball.png","jetrel-props--green-bottle.png","jetrel-props--open-book.png","jetrel-props--rose-bottle.png","jetrel-props--round-pouch.png","jetrel-props--small-vial.png"],"幻想生物":["tuxemon-creatures--001-rockitten.png","tuxemon-creatures--002-rockat.png","tuxemon-creatures--004-nut.png","tuxemon-creatures--005-bolt.png","tuxemon-creatures--007-tweesher.png","tuxemon-creatures--010-lambert.png","tuxemon-creatures--011-legko.png","tuxemon-creatures--013-agnite.png","tuxemon-creatures--019-memnomnom.png","tuxemon-creatures--023-dollfin.png"],"水果蔬菜":["bluecarrot-food--asparagus_02.png","bluecarrot-food--avocadoes_01.png","bluecarrot-food--blackberries_01.png","bluecarrot-food--blueberries_02.png","bluecarrot-food--bok_choy_01.png","bluecarrot-food--breadfruit_02.png","bluecarrot-food--celery_01.png","bluecarrot-food--coconut_02.png","bluecarrot-food--dragonfruit_02.png","bluecarrot-food--figs_01.png"],"烘焙甜点":["bluecarrot-food--bagel_sesame.png","bluecarrot-food--bread_pullman_loaf.png","bluecarrot-food--butter_02.png","bluecarrot-food--cake_chocolate_round.png","bluecarrot-food--cake_short.png","bluecarrot-food--coburg_roll_large.png","bluecarrot-food--coffee_beans_02.png","bluecarrot-food--croissant.png","bluecarrot-food--donut_chocolate.png","bluecarrot-food--donut_pink.png"]});
+  const GACHA_THEME_IDS = Object.freeze({'动物萌宠':'pet','烘焙甜点':'candy','幻想生物':'fantasy','水果蔬菜':'botanical','家居杂货':'cottage'});
+  const GACHA_THEME_LABELS = Object.freeze({pet:'萌宠照相馆',candy:'糖果邮局',fantasy:'星夜精灵图鉴',botanical:'四季植物图鉴',cottage:'小屋整理日'});
+  const GACHA_ITEM_URL = new URL('../../assets/pixel-art-library/游戏道具.txt', import.meta.url).href;
+  let gachaCache = null;
+  let gachaItemsCache = null;
+  function gachaState(){
+    if(!gachaCache){ const raw=safeObject(loadJSON(STORAGE_GACHA,{})); gachaCache={points:Math.max(0,Number(raw.points||0)),coins:Math.max(0,Number(raw.coins||0)),assets:safeObject(raw.assets),props:safeObject(raw.props),themes:safeObject(raw.themes),logs:Array.isArray(raw.logs)?raw.logs.slice(-120):[],propQueue:raw.propQueue,propQueueVersion:raw.propQueueVersion,propSerial:raw.propSerial}; }
+    return gachaCache;
+  }
+  function saveGacha(){ return saveJSON(STORAGE_GACHA,gachaState()); }
+  function gachaToast(text){ try{toast(text);}catch(_){} }
+  function gachaAwardPoints(amount,reason){ const n=Math.max(0,Math.floor(Number(amount)||0)); if(!n)return; const s=gachaState(); s.points+=n; saveGacha(); gachaToast('积分 +' + n + ' · ' + reason); }
+  function gachaAwardGame(game,outcome,theaterInfo){ const g=GAME_META[game]||{}; const base=g.mode==='single'?2:(outcome==='user_win'?3:2); gachaAwardPoints(base,g.mode==='single'?'单人游戏结束':'双人结算'); if(theaterInfo?.special) gachaAwardPoints(1,'触发特殊小剧场'); }
+  function gachaTimedPoint(){ const s=gachaState(); s.points+=1; saveGacha(); gachaToast('游玩满10分钟，积分 +1'); }
+  const GACHA_ITEM_META = GAME_PROP_DEFINITIONS;
+  function gachaItemMeta(item){ return GACHA_ITEM_META.find(x=>x.title===item)||{game:'游戏道具',title:item,desc:''}; }
+  function gachaItemNames(){ if(Array.isArray(gachaItemsCache))return gachaItemsCache; gachaItemsCache=GACHA_ITEM_META.map(x=>x.title); return gachaItemsCache; }
+
+
+  let gamePropSession=null;
+  let gamePropInputCleanup=()=>{};
+  function prepareGameProp(game,saved){
+    gamePropInputCleanup();gamePropInputCleanup=()=>{};
+    const persisted=saved?.gachaProp;
+    if(persisted?.title){
+      const def=GAME_PROP_DEFINITIONS.find(p=>p.title===persisted.title&&p.gameId===game);
+      gamePropSession=def?{...def,...persisted,gameId:game,flags:{...persisted.flags},starters:[]}:null;
+      return;
+    }
+    if(saved&&hasPlayableProgress(game,saved)){gamePropSession=null;return;}
+    const item=nextGameProp(gachaState(),game);
+    gamePropSession=item?{...item,committed:false,canceled:false,flags:{},starters:[]}:null;
+  }
+  function installGamePropRuntime(game){
+    const round=gamePropSession, box=qs('#wb-gamebox');
+    if(!round||round.canceled||!box)return;
+    const behavior=GAME_PROP_BEHAVIORS[round.title];if(!behavior)return;
+    box.dataset.wbPropTitle=round.title;box.dataset.wbPropKind=behavior.kind;box.classList.add('wb-prop-runtime-'+behavior.kind);
+    box.setAttribute('data-wb-prop-active','1');
+    if(behavior.kind==='hint')box.dataset.wbPropHint='ready';
+    if(behavior.kind==='protect')box.dataset.wbPropShield='ready';
+    if(behavior.kind==='bonus')box.dataset.wbPropBonus='ready';
+    if(behavior.kind==='start')box.dataset.wbPropStart='ready';
+    saveGamePropFlags();
+  }
+  function snapshotGameProp(){
+    if(!gamePropSession)return null;
+    const {title,uid,committed,canceled,flags}=gamePropSession;
+    return {title,uid,committed:!!committed,canceled:!!canceled,flags:{...flags}};
+  }
+  function gamePropActive(title){ return !!(gamePropSession&&!gamePropSession.canceled&&gamePropSession.title===title); }
+  function gamePropHas(title){return !!(gamePropSession?.committed&&!gamePropSession.canceled&&gamePropSession.title===title);}
+  function gamePropPending(title){return !!(gamePropSession&&!gamePropSession.canceled&&gamePropSession.title===title);}
+  function gamePropFlag(key,value){
+    if(!gamePropSession)return undefined;
+    if(arguments.length>1){gamePropSession.flags[key]=value;saveGamePropFlags();}
+    return gamePropSession.flags[key];
+  }
+  function saveGamePropFlags(){
+    if(!gamePropSession||!currentGame)return;
+    const saved=progressSaveCache[currentGame];
+    if(saved){saved.gachaProp=snapshotGameProp();scheduleProgressSave(currentGame);}
+  }
+  function gamePropOnce(title,key='used',limit=1){
+    if(!gamePropHas(title))return false;
+    const used=Number(gamePropSession.flags[key]||0);
+    if(used>=limit)return false;
+    gamePropSession.flags[key]=used+1;saveGamePropFlags();return true;
+  }
+  function gamePropOnStart(callback){
+    const round=gamePropSession;
+    if(!round||round.canceled||round.flags.initialApplied)return;
+    const run=()=>{if(round!==gamePropSession||round.canceled||round.flags.initialApplied)return;callback();round.flags.initialApplied=true;saveGamePropFlags();};
+    if(round.committed)run();else round.starters.push(run);
+  }
+  function renderGamePropBanner(){
+    qs('#wb-game-item-banner')?.remove();
+    const round=gamePropSession,box=qs('#wb-gamebox');
+    if(!round||round.committed||round.canceled||!box)return;
+    const banner=getHostDocument().createElement('div');
+    banner.id='wb-game-item-banner';banner.className='wb-game-item-banner';banner.setAttribute('role','status');
+    banner.innerHTML='<div class="wb-game-item-copy"><b>'+esc(round.title)+'</b><span>'+esc(round.desc)+'</span></div><button class="wb-btn" type="button">取消</button>';
+    banner.querySelector('button').onclick=()=>{
+      if(round!==gamePropSession||round.committed)return;
+      round.canceled=true;round.starters=[];banner.remove();saveGamePropFlags();
+    };
+    box.appendChild(banner);
+  }
+  function commitGameProp(){
+    const round=gamePropSession;
+    if(!round||round.committed||round.canceled)return true;
+    const store=gachaState(),backup=JSON.parse(JSON.stringify(store));
+    if(!consumeGameProp(store,round.uid)){round.canceled=true;renderGamePropBanner();return true;}
+    if(saveGacha()===false){
+      gachaCache=backup;toast('道具保存失败，请重试');return false;
+    }
+    round.committed=true;
+    round.flags.startedAtMs=currentGameDurationMs();
+    const starters=round.starters.splice(0);
+    starters.forEach(run=>run());
+    qs('#wb-game-item-banner')?.remove();
+    saveGamePropFlags();return true;
+  }
+  function armGamePropInput(game){
+    gamePropInputCleanup();
+    const doc=getHostDocument(),box=qs('#wb-gamebox'),round=gamePropSession;
+    if(!box||!round||round.committed||round.canceled)return;
+    const activate=event=>{
+      if(round!==gamePropSession||currentGame!==game||!gameStarted||gamePaused)return;
+      if(event.target?.closest?.('#wb-game-item-banner'))return;
+      if(event.type==='keydown'){
+        if(event.ctrlKey||event.metaKey||event.altKey||!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Enter','w','a','s','d','1','2','3','4','5','6','7','8','9'].includes(event.key))return;
+        if(event.target?.closest?.('input,textarea,select,[contenteditable="true"]'))return;
+        if(qs('.wb-modal-mask'))return;
+      }else if(event.target.closest?.('#wb-start-cover-btn,.wb-start-cover'))return;
+      if(!commitGameProp()){event.preventDefault();event.stopImmediatePropagation();return;}
+      gamePropInputCleanup();
+    };
+    box.addEventListener('pointerdown',activate,true);box.addEventListener('click',activate,true);
+    box.addEventListener('touchstart',activate,{capture:true,passive:false});doc.addEventListener('keydown',activate,true);
+    gamePropInputCleanup=()=>{box.removeEventListener('pointerdown',activate,true);box.removeEventListener('click',activate,true);box.removeEventListener('touchstart',activate,true);doc.removeEventListener('keydown',activate,true);};
+  }
+  function gachaAssetId(theme,file){ return theme+'::'+file; }
+  function gachaAssetLabel(file){ const base=String(file||'').replace(/\.[^.]+$/,'').replace(/^.*--/,''); return {"blue-whale-spouting":"喷水蓝鲸","brown-alpaca":"棕色羊驼","buffalo":"水牛","chubby-bumblebee":"胖胖大黄蜂","chubby-orange-cat":"橘色胖猫","clownfish":"小丑鱼","green-frog":"绿青蛙","green-serpent-coiled":"盘绕青蛇","little-bee":"小蜜蜂","little-brown-owl":"棕色小猫头鹰","blue-book":"蓝色书本","bread-loaf":"面包条","candle-holder":"烛台","ceramic-cup":"陶瓷杯","crystal-ball":"水晶球","green-bottle":"绿瓶","open-book":"打开的书","rose-bottle":"玫瑰瓶","round-pouch":"圆布袋","small-vial":"小药瓶","001-rockitten":"岩喵","002-rockat":"岩猫","004-nut":"坚果精灵","005-bolt":"闪电精灵","007-tweesher":"双尾精灵","010-lambert":"兰伯特","011-legko":"乐可","013-agnite":"阿格尼特","019-memnomnom":"贪吃兽","023-dollfin":"玩偶海豚","asparagus_02":"芦笋","avocadoes_01":"牛油果","blackberries_01":"黑莓","blueberries_02":"蓝莓","bok_choy_01":"小白菜","breadfruit_02":"面包果","celery_01":"芹菜","coconut_02":"椰子","dragonfruit_02":"火龙果","figs_01":"无花果","bagel_sesame":"芝麻贝果","bread_pullman_loaf":"吐司面包","butter_02":"黄油","cake_chocolate_round":"圆形巧克力蛋糕","cake_short":"小蛋糕","coburg_roll_large":"大可堡面包","coffee_beans_02":"咖啡豆","croissant":"可颂","donut_chocolate":"巧克力甜甜圈","donut_pink":"粉色甜甜圈"}[base]||base.replace(/[_-]+/g,' '); }
+  function gachaAssetUrl(theme,file){ return pixelLibraryAsset(theme+'/'+file); }
+  function gachaLog(entry){ const s=gachaState(); s.logs.push(Object.assign({at:Date.now()},entry)); s.logs=s.logs.slice(-120); saveGacha(); }
+  function gachaRandomResult(){ const s=gachaState(); s.coins+=1; if(Math.random()<.8){ const list=gachaItemNames(), item=list[Math.floor(Math.random()*list.length)], id='prop:'+item; grantGameProp(s,item); gachaLog({type:'prop',id,label:item,display:item}); return {type:'prop',id,label:item,display:item}; } const cats=Object.keys(GACHA_CATALOG), theme=cats[Math.floor(Math.random()*cats.length)], file=GACHA_CATALOG[theme][Math.floor(Math.random()*GACHA_CATALOG[theme].length)], id=gachaAssetId(theme,file), owned=!!s.assets[id]; if(owned){s.coins+=3; gachaLog({type:'duplicate',id,theme,file,label:gachaAssetLabel(file),display:gachaAssetLabel(file),coins:3}); return {type:'duplicate',id,theme,file,label:gachaAssetLabel(file),display:gachaAssetLabel(file),coins:3};} s.assets[id]=true; gachaLog({type:'asset',id,theme,file,label:gachaAssetLabel(file),display:gachaAssetLabel(file)}); return {type:'asset',id,theme,file,label:gachaAssetLabel(file),display:gachaAssetLabel(file)}; }
+  function gachaPull(count){ const n=Math.max(1,Math.min(5,Number(count)||1)), cost=n*5, s=gachaState(); if(s.points<cost){gachaToast('积分不足，需要 '+cost+' 积分'); return null;} s.points-=cost; const out=[]; for(let i=0;i<n;i++)out.push(gachaRandomResult()); saveGacha(); return out; }
+  function gachaAssetOwned(theme,file){return !!gachaState().assets[gachaAssetId(theme,file)];}
+  function gachaThemeComplete(theme){return GACHA_CATALOG[theme].every(file=>gachaAssetOwned(theme,file));}
+  function gachaAwardTheme(theme){ const id=GACHA_THEME_IDS[theme]; if(!id)return; const s=gachaState(); if(!gachaThemeComplete(theme)||s.themes[id])return; s.themes[id]=true; saveGacha(); setSettingsIfChanged({theme:id}); syncPopupModeClass(); gachaToast('恭喜获得主题：'+(GACHA_THEME_LABELS[id]||id)); }
+  function gachaImageHTML(result, cls){ return result.type==='asset'||result.type==='duplicate' ? '<img class="'+(cls||'')+'" src="'+esc(gachaAssetUrl(result.theme,result.file))+'" alt="'+esc(result.label)+'">' : ''; }
+  function renderGachaRecords(){ const s=gachaState(),doc=getHostDocument(),old=qs('#wb-gacha-records-mask',doc);if(old)old.remove();const mask=doc.createElement('div');mask.id='wb-gacha-records-mask';mask.className='wb-modal-mask '+themeClass();const rows=s.logs.slice().reverse().map(x=>{const meta=x.type==='prop'?gachaItemMeta(x.display||x.label):null;const assetLabel=(x.type==='asset'||x.type==='duplicate')&&x.file?gachaAssetLabel(x.file):'';const label=x.type==='prop'?'游戏：'+(meta?.game||'道具')+'：'+(meta?.title||x.display||x.label||'道具'):assetLabel||x.display||x.label||'抽取';return '<div class="wb-gacha-record-row '+(x.type==='asset'||x.type==='duplicate'?'gold':'')+'"><time>'+esc(new Date(x.at).toLocaleString())+'</time><span>'+esc(label)+'</span><small>'+esc(x.type==='duplicate'?'重复转为 3 U币':x.type==='asset'?'物品':'道具')+'</small></div>';}).join('')||'<div class="wb-muted">还没有抽取记录。</div>';mask.innerHTML='<div class="wb-gacha-panel"><div class="wb-modal-title">抽取记录</div><div class="wb-gacha-records">'+rows+'</div><div class="wb-actions"><button class="wb-btn" id="wb-gacha-record-close">关闭</button></div></div>';doc.body.appendChild(mask);appendModalMask(mask);qs('#wb-gacha-record-close',mask).onclick=()=>mask.remove(); }
+  function gachaConfirm(title,message,ok){ showConfirm(title,message,ok); }
+  function gachaExchangeAsset(theme,file){ const s=gachaState(), id=gachaAssetId(theme,file); if(gachaAssetOwned(theme,file)){gachaToast('这个物品已经拥有了');return;} if(s.coins<5){gachaToast('U币不足，需要 5 U币');return;} gachaConfirm('兑换物品','确定用 5 U币兑换「'+gachaAssetLabel(file)+'」吗？',()=>{s.coins-=5;s.assets[id]=true;gachaLog({type:'asset',id,theme,file,label:gachaAssetLabel(file),display:gachaAssetLabel(file),exchange:true});saveGacha();if(gachaThemeComplete(theme))gachaAwardTheme(theme);renderGachaShop('inventory');}); }
+  function gachaExchangeProp(item){ const s=gachaState(); if(s.coins<1){gachaToast('U币不足，需要 1 U币');return;} gachaConfirm('兑换道具','确定用 1 U币兑换「'+item+'」吗？',()=>{s.coins-=1;grantGameProp(s,item);gachaLog({type:'prop',id:'prop:'+item,label:item,display:item,exchange:true});saveGacha();renderGachaShop('props');}); }
+function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.props[item]||0)); if(!count){gachaToast('当前道具次数为 0');return;} gachaConfirm('卖掉道具','确定清空「'+item+'」的 '+count+' 次吗？将获得 '+count+' U币。',()=>{sellGameProp(s,item);gachaLog({type:'prop-sell',id:'prop:'+item,label:item,display:item,coins:count});saveGacha();renderGachaShop('props');}); }
+  function renderGachaShop(page){
+    const doc=getHostDocument(), old=qs('#wb-gacha-shop-mask',doc);
+    const s=gachaState(), mask=old || doc.createElement('div');
+    if(!old){
+      mask.id='wb-gacha-shop-mask';
+      mask.className='wb-modal-mask wb-gacha-shop-mask '+themeClass();
+      doc.body.appendChild(mask);
+      appendModalMask(mask);
+    } else {
+      mask.className='wb-modal-mask wb-gacha-shop-mask '+themeClass();
+    }
+    const cats=Object.keys(GACHA_CATALOG);
+    let content='';
+    if(page==='inventory'){
+      content=cats.map(theme=>{
+        const files=GACHA_CATALOG[theme], complete=gachaThemeComplete(theme), id=GACHA_THEME_IDS[theme];
+        const items=files.map(file=>{
+          const owned=gachaAssetOwned(theme,file);
+          const unlock=owned ? '<small class="wb-gacha-unlock-date">解锁日期：'+esc(new Date(s.logs.find(x=>x.id===gachaAssetId(theme,file))?.at||Date.now()).toLocaleDateString())+'</small>' : '';
+          const exchange=owned ? '' : '<button class="wb-btn" data-gacha-exchange-asset="'+esc(theme+'|'+file)+'">兑换 · 5U</button>';
+          return '<article class="wb-gacha-inventory-item '+(owned?'owned':'locked')+'"><img src="'+esc(gachaAssetUrl(theme,file))+'" alt="'+esc(gachaAssetLabel(file))+'"><span>'+esc(gachaAssetLabel(file))+'</span>'+unlock+exchange+'</article>';
+        }).join('');
+        return '<section class="wb-gacha-collection"><header><div><b>'+esc(theme)+'</b><small>'+files.filter(f=>gachaAssetOwned(theme,f)).length+' / 10</small></div><button class="wb-btn wb-gacha-theme-redeem" data-gacha-theme="'+esc(theme)+'" '+(complete&&!s.themes[id]?'':'disabled')+'>兑换主题</button></header><div class="wb-gacha-inventory-grid">'+items+'</div></section>';
+      }).join('');
+    } else {
+      content='<section class="wb-gacha-props"><div class="wb-gacha-prop-groups">'+[...new Set(GACHA_ITEM_META.map(x=>x.game))].map(game=>{
+        const rows=GACHA_ITEM_META.filter(x=>x.game===game).map(meta=>{
+          const count=Number(s.props[meta.title]||0);
+          return '<article class="wb-gacha-prop-row"><div class="wb-gacha-prop-copy"><b>'+esc(meta.title)+'</b><p>'+esc(meta.desc)+'</p></div><span class="wb-gacha-prop-count">已抽取 '+count+' 次</span><div class="wb-gacha-prop-actions"><button class="wb-btn" data-gacha-exchange-prop="'+esc(meta.title)+'">兑换 · 1U</button><button class="wb-btn danger" data-gacha-sell-prop="'+esc(meta.title)+'">卖掉</button></div></article>';
+        }).join('');
+        return '<div class="wb-gacha-prop-group"><h3>'+esc(game)+'</h3>'+rows+'</div>';
+      }).join('')+'</div></section>';
+    }
+    mask.innerHTML='<div class="wb-gacha-panel wb-gacha-shop-panel"><header class="wb-gacha-shop-head"><div><span class="wb-gacha-eyebrow">COLLECTION SHOP</span><h2>商店</h2></div><strong>U币 <b>'+s.coins+'</b></strong><button class="wb-btn wb-gacha-shop-back" id="wb-gacha-shop-close" type="button">返回</button></header><div class="wb-gacha-shop-tabs"><button class="wb-btn '+(page==='inventory'?'primary':'')+'" data-gacha-shop-page="inventory">物品栏</button><button class="wb-btn '+(page==='props'?'primary':'')+'" data-gacha-shop-page="props">换取道具</button></div><div class="wb-gacha-shop-content">'+content+'</div></div>';
+    qs('#wb-gacha-shop-close',mask).onclick=()=>mask.remove();
+    qsa('[data-gacha-shop-page]',mask).forEach(b=>b.onclick=()=>renderGachaShop(b.dataset.gachaShopPage));
+    qsa('[data-gacha-exchange-asset]',mask).forEach(b=>b.onclick=()=>{const [theme,file]=b.dataset.gachaExchangeAsset.split('|');gachaExchangeAsset(theme,file);});
+    qsa('[data-gacha-exchange-prop]',mask).forEach(b=>b.onclick=()=>gachaExchangeProp(b.dataset.gachaExchangeProp));
+    qsa('[data-gacha-sell-prop]',mask).forEach(b=>b.onclick=()=>gachaSellProp(b.dataset.gachaSellProp));
+    qsa('[data-gacha-theme]',mask).forEach(b=>b.onclick=()=>gachaAwardTheme(b.dataset.gachaTheme));
+  }
+
+  function renderDrawThemeRoom(){
+    syncPopupModeClass(); const body=qs('#wb-body'); if(!body)return;
+    const popup=qs('#'+POPUP_ID),shell=qs('#'+SHELL_ID); popup?.classList.add('wb-intimacy-room-open','wb-draw-room-open'); shell?.classList.add('wb-intimacy-room-open','wb-draw-room-open');
+    body.className='wb-body wb-intimacy-mode wb-draw-mode';
+    body.innerHTML='<div id="wb-gacha-reference-host" class="wb-gacha-reference-host"></div>';
+    const host=qs('#wb-gacha-reference-host',body);
+    const normalize=result=>{
+      if(result.type==='prop'){const meta=gachaItemMeta(result.display||result.label);return {...result,title:meta.title,game:meta.game,description:meta.desc,image:Object.values(GAME_META).find(g=>g.name===meta.game.replace('1010','1010!'))?.iconImage,icon:'✉'};}
+      const label=result.file?gachaAssetLabel(result.file):result.display||result.label||'物品';
+      return {...result,title:label,description:result.type==='duplicate'?'重复物品，已自动转换为 3 U币':'物品已收入物品栏',image:gachaAssetUrl(result.theme,result.file)};
+    };
+    return mountGachaReference(host,{
+      points:()=>gachaState().points,
+      pull:count=>{const out=gachaPull(Number(count));return out?.map(normalize)||null;},
+      records:renderGachaRecords,
+      shop:()=>renderGachaShop('inventory'),
+    });
+  }
+
   function renderIntimacy() {
     syncPopupModeClass();
+    const popup = qs('#' + POPUP_ID);
+    const shell = qs('#' + SHELL_ID);
+    if (popup) {
+      popup.classList.add('wb-intimacy-room-open');
+      popup.classList.remove('wb-draw-room-open');
+    }
+    if (shell) {
+      shell.classList.add('wb-intimacy-room-open');
+      shell.classList.remove('wb-draw-room-open');
+    }
     const body = qs('#wb-body');
     body.className = 'wb-body wb-intimacy-mode';
     if (petReturnHouseOnRender) {
@@ -6179,11 +6756,15 @@ export async function initWanbanXiaowu(options = {}) {
     clearPetTimers();
     body.innerHTML = '<div class="wb-intimacy-hub">'
       + '<button class="wb-intimacy-button" id="wb-pet-trial" type="button"><img src="' + esc(PET_BUTTON_URL) + '" alt=""><span>灵息小窝</span></button>'
+      + '<button class="wb-intimacy-button wb-draw-entry" id="wb-draw-entry" type="button"><img src="' + esc(GACHA_BUTTON_URL) + '" alt=""><span>抽抽乐</span></button>'
+      + '<button class="wb-intimacy-button" id="wb-small-buddy" data-soon="1" type="button"><img src="' + esc(SMALL_BUDDY_BUTTON_URL) + '" alt=""><span>小小伙伴</span></button>'
       + '<button class="wb-intimacy-button" data-soon="1" type="button"><img src="' + esc(HEART_CHALLENGE_URL) + '" alt=""><span>心动挑战</span></button>'
       + '<button class="wb-intimacy-button" data-soon="1" type="button"><img src="' + esc(FARM_BUTTON_URL) + '" alt=""><span>种下心动</span></button>'
       + '</div>';
     const trial = qs('#wb-pet-trial', body);
     if (trial) trial.onclick = openPetFullEntry;
+    const drawEntry = qs('#wb-draw-entry', body);
+    if (drawEntry) drawEntry.onclick = openDrawLottery;
     qsa('[data-soon="1"]', body).forEach(btn => { btn.onclick = () => toast('敬请期待'); });
   }
 
@@ -7355,15 +7936,14 @@ export async function initWanbanXiaowu(options = {}) {
     const d = String(dateKey || todayKey()).split('-');
     return d.length >= 3 ? d[0] + '.' + d[1] + '.' + d[2] : String(dateKey || '');
   }
-  function petMiniConfirm(title, message, onConfirm, onCancel) {
-    const target = petStorageTarget();
+  function petMiniConfirm(title, message, onConfirm, onCancel, target = petStorageTarget()) {
     const doc = getHostDocument();
     const mask = doc.createElement('div');
     mask.className = modalMaskClass();
     mask.innerHTML = '<div class="wb-modal wb-mini-modal wb-pet-modal"><div class="wb-pet-modal-head"><div class="wb-pet-modal-title">' + esc(title) + '</div></div><div class="wb-api-status">' + esc(message) + '</div><div class="wb-actions" style="margin-top:12px;"><button class="wb-btn primary" id="wb-pet-mini-ok" style="flex:1;">是</button><button class="wb-btn" id="wb-pet-mini-cancel" style="flex:1;">返回</button></div></div>';
     appendModalMask(mask);
     qs('#wb-pet-mini-ok', mask).onclick = () => {
-      if (!petTargetIsCurrent(target)) { mask.remove(); toast('当前宠物已切换，请重新操作'); return; }
+      if (target && !petTargetIsCurrent(target)) { mask.remove(); toast('当前宠物已切换，请重新操作'); return; }
       try { if (onConfirm) onConfirm(); mask.remove(); }
       catch (error) { toast(error.message); }
     };
@@ -8131,7 +8711,11 @@ export async function initWanbanXiaowu(options = {}) {
   }
 
   function openPetFullCharPicker(parentMask) {
-    if (settings().lastHostCardId !== characterCardId(currentHostCharacter())) syncCurrentHostRoleContext();
+    const current = currentHostCharacter();
+    if (current && settings().lastHostCardId !== characterCardId(current)) {
+      try { syncCurrentHostRoleContext(); }
+      catch (error) { console.warn('[玩伴小屋] Could not refresh the saved role before pet adoption:', error); }
+    }
     const doc = getHostDocument();
     const old = qs('#wb-pet-char-picker-mask', doc);
     if (old) old.remove();
@@ -8153,12 +8737,12 @@ export async function initWanbanXiaowu(options = {}) {
         let c;
         try { c = petFullEnsureCaretaker(opt); }
         catch (error) { toast(error.message); return; }
-        mask.remove();
-        if (parentMask) parentMask.remove();
         const latest = petFullCaretakerById(c.id) || c;
         if (petFullActivePet(petFullData(), latest)) { withPetFullActive(latest.id); renderPetHouse(); }
         else openPetAdoptionForm(latest);
-      });
+        mask.remove();
+        parentMask?.remove();
+      }, undefined, null);
     });
   }
 
@@ -9095,6 +9679,7 @@ export async function initWanbanXiaowu(options = {}) {
 		    const lineGameOptions = Object.values(GAME_META).map(g => '<option value="' + esc(g.id) + '">' + esc(g.name) + '</option>').join('');
 		    const fontOptions = '<option value="">默认字体</option>' + customFonts().map(f => '<option value="' + esc(f.name) + '">' + esc(f.name) + '</option>').join('');
 		    const languageOptions = specialLanguageOptions().map(x => '<option value="' + esc(x) + '">' + esc(x) + '</option>').join('');
+    const unlockedDrawThemeOptions = Object.entries(DRAW_THEME_META).filter(([id]) => gachaState().themes[id]).map(([id, meta]) => '<option value="' + esc(id) + '">【抽抽乐】' + esc(meta.label) + '</option>').join('');
 		    const charPreview = currentCharDescription(Object.assign({}, cfg, { injectCharDesc: true }));
     body.innerHTML = '<div class="wb-settings-grid">'
       + updatePanelHTML()
@@ -9110,7 +9695,7 @@ export async function initWanbanXiaowu(options = {}) {
       + '<label class="wb-switch"><input id="wb-message-notify" type="checkbox" ' + (cfg.messageNotify ? 'checked' : '') + '>RP正文完成提醒</label>'
       + '<div class="wb-muted" style="font-size:11px;margin-top:-10px;padding-left:24px;line-height:1;">防沉迷系统（不是）</div>'
       + '<div class="wb-preset-row"><span class="wb-muted" style="flex:1;">正文标签：&lt;' + esc(cfg.messageNotifyTag || 'content') + '&gt;...&lt;/' + esc(cfg.messageNotifyTag || 'content') + '&gt;</span><button class="wb-btn" id="wb-message-tag-btn">设置正文标签</button></div>'
-	      + '<div class="wb-field"><label>美化主题</label><select class="wb-select" id="wb-theme"><option value="tavern">跟随酒馆美化主题</option><option value="day">【日】梦幻掌机</option><option value="arcade">【日】晴日信箱</option><option value="spring">【日】春野物语</option><option value="mono">【日】黑白像素</option><option value="night">【夜】霓虹游戏舱</option><option value="cyber">【夜】赛博街机</option><option value="card">【夜】红黑牌剧场</option></select></div>'
+	      + '<div class="wb-field"><label>美化主题</label><select class="wb-select" id="wb-theme"><option value="tavern">跟随酒馆美化主题</option><option value="day">【日】梦幻掌机</option><option value="arcade">【日】晴日信箱</option><option value="spring">【日】春野物语</option><option value="mono">【日】黑白像素</option><option value="night">【夜】霓虹游戏舱</option><option value="cyber">【夜】赛博街机</option><option value="card">【夜】红黑牌剧场</option>' + unlockedDrawThemeOptions + '</select></div>'
 	      + '<div class="wb-field"><label>全局字体</label><div class="wb-preset-row"><select class="wb-select" id="wb-font-select">' + fontOptions + '</select><button class="wb-btn" id="wb-font-edit" type="button">编辑</button></div></div>'
       + '</div>'
       + '<div class="wb-panel"><div class="wb-section-title">API 配置</div>'
@@ -9503,16 +10088,21 @@ export async function initWanbanXiaowu(options = {}) {
     if (!Object.keys(plan).length) throw new Error('没有找到可导入的玩伴小屋数据。');
     return plan;
   }
-  function commitImportPlan(plan) {
+  async function commitImportPlan(plan) {
+    const archived = Object.fromEntries(Object.entries(plan).filter(([key]) => generatedContentKeys.has(key)));
+    const localKeys = Object.keys(plan).filter(key => !generatedContentKeys.has(key));
     const originals = {};
-    Object.keys(plan).forEach(key => { originals[key] = localStorage.getItem(key); });
+    localKeys.forEach(key => { originals[key] = localStorage.getItem(key); });
     try {
-      Object.keys(plan).forEach(key => {
+      localKeys.forEach(key => {
         pendingDataWrites.delete(key);
         clearStorageFailure(key);
         if (key === STORAGE_SUMMARY_REQ) localStorage.setItem(key, String(plan[key] || ''));
-        else writeStoredJSON(localStorage, key, plan[key]);
+        else writeStoredJSON(localStorage, key, plan[key], { atomic:true });
       });
+      if (Object.keys(archived).length && !await saveGeneratedContent(() => archived, { keepDraft:false })) {
+        throw new Error(lastStorageWriteError);
+      }
     } catch(e) {
       Object.keys(originals).forEach(key => {
         try {
@@ -9574,7 +10164,10 @@ export async function initWanbanXiaowu(options = {}) {
     const data = { app:'玩伴小屋', scriptId:SCRIPT_ID, version:EXTENSION_VERSION, exportedAt:new Date().toISOString(), items:{} };
     exportDataKeys().forEach(key => {
       if (key === STORAGE_SETTINGS) data.items[key] = settingsWithoutApi(loadJSON(key, {}));
-      else if (key === STORAGE_SUMMARY_REQ) data.items[key] = localStorage.getItem(key) || '';
+      else if (key === STORAGE_SUMMARY_REQ) {
+        try { data.items[key] = localStorage.getItem(key) || ''; }
+        catch (_) { data.items[key] = ''; }
+      }
       else if (key === STORAGE_RECORDS) data.items[key] = records();
       else if (key === STORAGE_PET_TEST) data.items[key] = petTrialState();
       else if (key === STORAGE_PET_FULL) {
@@ -9585,7 +10178,7 @@ export async function initWanbanXiaowu(options = {}) {
         data.items[key] = Object.assign({}, progress(), progressSaveCache);
         progressDeleteCache.forEach(game => { delete data.items[key][game]; });
       }
-      else data.items[key] = loadJSON(key, null);
+      else data.items[key] = contentArchive.drafts.get(key) ?? loadJSON(key, null);
     });
     for (const { target, state } of pendingPetStates.values()) {
       if (target.mode === 'test') data.items[STORAGE_PET_TEST] = state;
@@ -9617,11 +10210,11 @@ export async function initWanbanXiaowu(options = {}) {
         const items = data.items || data;
         const plan = await buildImportPlan(items);
         const st = qs('#wb-import-export-status'); if (st) st.textContent = '已读取备份：' + (file.name || '备份文件') + '，等待确认导入。';
-        showConfirm('导入备份', '导入前会先校验并修复可恢复的数据；如果手机存储空间不足或写入失败，会放弃导入并保留当前数据。当前 API 配置和 API 预设会保留，不会被覆盖。确定要继续导入吗？', () => {
+        showConfirm('导入备份', '导入前会先校验并修复可恢复的数据；如果手机存储空间不足或写入失败，会放弃导入并保留当前数据。当前 API 配置和 API 预设会保留，不会被覆盖。确定要继续导入吗？', async () => {
           try {
             flushSettingsProgress();
             flushAllProgressSaves(true);
-            commitImportPlan(plan);
+            await commitImportPlan(plan);
           } catch(importErr) {
             const failStatus = qs('#wb-import-export-status'); if (failStatus) failStatus.textContent = '导入失败：' + (importErr && importErr.message ? importErr.message : importErr);
             toast('导入失败，已保留原数据');
@@ -10419,6 +11012,7 @@ export async function initWanbanXiaowu(options = {}) {
       if (game === 'minesweeper') return [['score','normal'], ['score','record'], ['score','super_good'], ['score','bad_luck'], ['score','minesweeper_regret'], ['score','mine_lucky']];
       if (game === 'shuerte') return [['score','normal'], ['score','record'], ['score','super_good'], ['score','shuerte_focus'], ['score','shuerte_regret'], ['score','long_run']];
       if (game === 'numberklotski') return [['score','normal'], ['score','record'], ['score','klotski_efficient'], ['score','klotski_speed'], ['score','klotski_master'], ['score','klotski_undo'], ['score','klotski_persistence']];
+      if (game === 'nonogram') return [['score','normal'], ['score','record'], ['score','nonogram_fast'], ['score','nonogram_mark'], ['score','long_run']];
       if (game === 'uyangle') return [['score','normal'], ['score','super_good'], ['score','uyangle_clutch'], ['score','bad_luck'], ['score','long_run']];
       if (game === 'screw') return [['score','screw_success'], ['score','screw_fail'], ['score','record'], ['score','super_good'], ['score','screw_regret'], ['score','long_run']];
       if (game === 'popstar') return [['score','normal'], ['score','record'], ['score','super_good'], ['score','super_bad'], ['score','popstar_clutch'], ['score','popstar_godmove'], ['score','popstar_clear_all'], ['score','long_run']];
@@ -10482,26 +11076,14 @@ export async function initWanbanXiaowu(options = {}) {
   }
   function saveCompleteTheaterPack(game, jobs, data, roleName) {
     const targetRole = normalizePresetName(roleName || companionRoleKey());
-    const previous = getTheaterCache();
-    const next = Object.assign({}, previous);
-    jobs.forEach(([outcome, special]) => {
-      next[theaterCacheKeyForName(targetRole, game, outcome, special === 'normal' ? '' : special)] = data[theaterPackKey(outcome, special)];
+    assertTheaterPackShape(jobs, data);
+    return saveGeneratedContent(() => {
+      const next = { ...generatedContentForWrite(STORAGE_THEATERS) };
+      jobs.forEach(([outcome, special]) => {
+        next[theaterCacheKeyForName(targetRole, game, outcome, special === 'normal' ? '' : special)] = data[theaterPackKey(outcome, special)];
+      });
+      return { [STORAGE_THEATERS]:next };
     });
-    if (!saveJSON(STORAGE_THEATERS, next)) return false;
-    const stored = safeObject(loadJSON(STORAGE_THEATERS, {}));
-    const savedPack = {};
-    const valid = jobs.length > 0 && jobs.every(([outcome, special]) => {
-      const saved = stored[theaterCacheKeyForName(targetRole, game, outcome, special === 'normal' ? '' : special)];
-      savedPack[theaterPackKey(outcome, special)] = saved;
-      return Array.isArray(saved) && saved.length === 3 && saved.every(item => normalizeTheaterItem(item).some(part => String(part || '').trim()));
-    }) && JSON.stringify(savedPack) === JSON.stringify(data);
-    if (valid) {
-      theaterCache = stored;
-      return true;
-    }
-    saveJSON(STORAGE_THEATERS, previous);
-    lastStorageWriteError = '小剧场写入后读回校验失败';
-    return false;
   }
   function theaterStylePromptLines(override) {
     const lines = String(override || '').trim() ? String(override).split(/\r?\n/) : (promptTemplates().theater || PROMPT_TEMPLATES.theater);
@@ -10578,6 +11160,8 @@ export async function initWanbanXiaowu(options = {}) {
 	      ,flappy_speed:'像素鸟进入第8难度阶段的高速封顶区，重点写管道加速、缝隙变窄后user仍在飞行。'
 	      ,flappy_endurance:'像素鸟单局存活至少60秒，重点写长时间保持专注和节奏。'
 	      ,flappy_quick_crash:'像素鸟8秒内、3次拍翅以内且零分撞击，可以轻松调侃开局过快结束，同时邀请user再来一局。'
+      ,nonogram_fast:'数织中等或困难难度在限定时间一半以内完成，重点写快速排除与填黑。'
+      ,nonogram_mark:'数织标记至少10个空格后完成，重点写user先排除再填黑。'
     };
     const sceneText = jobs.map(([outcome, special]) => {
       const resultText = outcome === 'score' ? '单人分数结算' : formatRecordResultForPrompt(outcome);
@@ -10679,19 +11263,9 @@ export async function initWanbanXiaowu(options = {}) {
     }
     if (!data) data = fallbackGenerated(game, promptCfg);
     const wordBank = game === 'wordguess' && Array.isArray(data.word_bank) ? data.word_bank.map(normalizeWordGuessRoundData).filter(Boolean) : null;
-    const previousLines = game === 'wordguess' ? roleLines() : null;
-    const previousWordBank = game === 'wordguess' ? loadJSON(STORAGE_WORD_GUESS_BANK, {}) : null;
     data = normalizeGeneratedLines(game, data, targetRole);
-    if (!saveRoleLineSetForName(game, targetRole, preset, data)) {
+    if (!await saveRoleLineSetForName(game, targetRole, preset, data, wordBank)) {
       const reason = '生成成功，但语录未能写入浏览器存储' + (lastStorageWriteError ? '：' + lastStorageWriteError : '');
-      lineGenerationFailures[failKey] = reason;
-      if (opts.skipOnApiFailure) return { skipped:true, reason, output:rawOutput || JSON.stringify(data, null, 2), debug:apiDebug };
-      throw new Error(reason);
-    }
-    if (wordBank && wordBank.length && !saveWordGuessBank(wordBank, targetRole)) {
-      saveRoleLines(previousLines);
-      saveJSON(STORAGE_WORD_GUESS_BANK, previousWordBank);
-      const reason = '生成成功，但我说你猜题库未能完整写入浏览器存储';
       lineGenerationFailures[failKey] = reason;
       if (opts.skipOnApiFailure) return { skipped:true, reason, output:rawOutput || JSON.stringify(data, null, 2), debug:apiDebug };
       throw new Error(reason);
@@ -10930,7 +11504,7 @@ export async function initWanbanXiaowu(options = {}) {
     let score = state?.score || 0;
     let details = state?.details || { perfects:0, nearMisses:0 };
     let seen = state?.seen || {};
-    let dead = false;
+    let dead = false, propGuide = gamePropHas('精准辅助线'), propEdgeShield = gamePropHas('边缘救星');
     let charging = false;
     let charge = 0;
     let chargeDir = 1;
@@ -11019,8 +11593,10 @@ export async function initWanbanXiaowu(options = {}) {
       const dist = Math.max(1, Math.hypot(vx, vy));
       const power = 72 + charge * 230;
       const ratio = power / dist;
-      const ex = player.x + vx * ratio, ey = player.y + vy * ratio;
-      const willMiss = Math.hypot(ex - to.x, ey - standY(to)) > to.r * .72;
+      let ex = player.x + vx * ratio, ey = player.y + vy * ratio;
+      const missDistance = Math.hypot(ex - to.x, ey - standY(to));
+      let willMiss = missDistance > to.r * .72;
+      if (willMiss && missDistance <= to.r && propEdgeShield && gamePropOnce('边缘救星','rescue')) { ex=to.x; ey=standY(to); willMiss=false; }
       if (!seen.gameover && willMiss) { seen.gameover = 1; speak('jump', 'gameover'); }
       flight = {
         t: 0,
@@ -11233,7 +11809,7 @@ export async function initWanbanXiaowu(options = {}) {
       }
       ctx.globalAlpha = 1;
     }
-    function drawChargeFx(){
+    function drawChargeFx(){ if(propGuide&&score<5&&charging){ctx.save();ctx.globalAlpha=.25;ctx.fillStyle='#d9a441';const from=platforms[0], to=platforms[1];const dx=to.x-from.x, dy=to.y-from.y;const ratio=(72+charge*230)/Math.max(1,Math.hypot(dx,dy));ctx.beginPath();ctx.arc(player.x+dx*ratio,player.y+dy*ratio,5,0,Math.PI*2);ctx.fill();ctx.restore();}
       if(!charging || flight) return;
       const night = isNightTheme();
       const ring = 26 + charge * 42;
@@ -11510,7 +12086,8 @@ export async function initWanbanXiaowu(options = {}) {
     view.setTimeout(schedule, 10000);
   }
 
-  function init() {
+  async function init() {
+    await contentArchive.hydrate();
     addMenuItem();
     bindRuntimeVisibility();
     bindPersistenceInputTracking();
@@ -11580,7 +12157,7 @@ export async function initWanbanXiaowu(options = {}) {
     autoSaveInjectionSettingsFromUI();
     toast('注入设置已保存'); render();
   }
-  function saveWorldPresetFromUI() {
+  async function saveWorldPresetFromUI() {
     if (!currentHostCharacter()) { toast('请先在酒馆打开要保存到的角色卡'); return; }
     if (wbAutoSaveTimer) { clearTimeout(wbAutoSaveTimer); wbAutoSaveTimer = null; }
     const previous = settings();
@@ -11589,7 +12166,7 @@ export async function initWanbanXiaowu(options = {}) {
     if (nameInput && !nameInput.value.trim()) nameInput.value = name;
     const role = worldPresetSnapshotFromUI(name);
     if (previous.charName === role.charName && previous.roleKey !== role.roleKey
-      && !copyRoleGeneratedContent(previous.roleKey || previous.charName, role.roleKey)) {
+      && !await copyRoleGeneratedContent(previous.roleKey || previous.charName, role.roleKey)) {
       toast('原有语录或小剧场复制保存失败，请检查存储空间后重试');
       return;
     }
@@ -11609,15 +12186,9 @@ export async function initWanbanXiaowu(options = {}) {
       const currentCard = currentHostCharacter();
       if (!currentCard) { toast('未读取到酒馆当前角色卡，请确认当前不是群聊'); return; }
       const currentName = normalizePresetName(characterNameValue(currentCard) || hostRoleName() || name);
-      const currentCardId = characterCardId(currentCard);
-      const role = captureRoleContext({
-        ...roleBindingForCard(currentCard),
-        roleKey:roleKeyOf(roleForCardAndName(currentCardId, currentName)) || newRoleKey(),
-        roleUpdatedAt:Date.now(),
-        charName:currentName,
-        userDescSource:'auto',
+      const role = captureRoleContext(freshRoleForCard(currentCard, {
         breakLimitPrompt:currentName === companionName() ? (qs('#wb-break-limit-prompt')?.value || '') : ''
-      }, currentName, currentCard);
+      }), currentName, currentCard);
       activateCompanionRole(role, { makeDefault:true });
       renderSettings();
       toast('已恢复当前角色卡“' + currentName + '”的默认设定');
@@ -11662,7 +12233,7 @@ export async function initWanbanXiaowu(options = {}) {
       const saved = savedProgress === undefined ? gameProgress(game) : savedProgress;
       cancelGameEntryPrompt();
       if (saved && hasPlayableProgress(game, saved)) showProgressChoice(game, saved);
-      else if (game === 'linklink' || game === 'blackjack') startCurrentGame(game);
+      else if ((game === 'linklink' || game === 'blackjack') && (!gamePropSession || gamePropSession.canceled || gamePropSession.committed)) startCurrentGame(game);
     };
     check();
   }
@@ -11685,6 +12256,8 @@ export async function initWanbanXiaowu(options = {}) {
     const dockSide = companionDockSide(cfg);
     const layoutClass = (cfg.companion ? ('companion-pc-' + (dockSide === 'start' ? 'left' : 'right') + ' companion-mobile-' + (dockSide === 'start' ? 'top' : 'bottom')) : 'no-companion') + ' game-layout-' + id;
     body.innerHTML = '<div class="wb-layout ' + layoutClass + '"><div class="wb-panel wb-game-main"><div class="wb-toolbar"><button class="wb-btn" id="wb-back">返回</button><div class="wb-stat"><span class="wb-pill wb-title-row"><span class="wb-game-title-text">' + esc(g.name) + '</span><button class="wb-rule-btn" id="wb-game-rules" title="游戏介绍" aria-label="游戏介绍" type="button">💡</button></span><span class="wb-pill" id="wb-score">本局：0</span><span class="wb-pill" id="wb-high">' + esc(scoreDisplay(id)) + '</span></div><div class="wb-actions">' + wordBankTools + lineTools + '<button class="wb-btn" id="wb-game-records">记录</button>' + pauseBtn + '<button class="wb-btn" id="wb-restart">重开</button></div></div><div class="wb-board-wrap wb-gamebox-' + esc(id) + '" id="wb-gamebox"><div class="wb-start-cover"><div>准备开始</div><button class="wb-btn primary" id="wb-start-cover-btn">开始游戏</button></div></div></div>' + companionPanel + '</div>';
+    prepareGameProp(id, prefetchedProgress === undefined ? gameProgress(id) : prefetchedProgress);
+    renderGamePropBanner();
     prepareGameEntry(id);
     primeMessageNotifyBaseline();
     gameStarted = false; gamePaused = true;
@@ -11807,11 +12380,20 @@ export async function initWanbanXiaowu(options = {}) {
       ? isolatedRole(resumeState.roleContext) : roleContextSnapshot(currentLinePreset(id));
     currentRoundProgressRecordId = String(resumeState?.progressRecordId || ('rec_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
     setCurrentLinePreset(id, roleKeyOf(currentRoundRoleContext));
+    if (resumeState?.gachaProp) prepareGameProp(id,resumeState); else if (forceNew) prepareGameProp(id,null);
+    if (id==='linklink' && gamePropActive('时间沙漏') && !gamePropSession.committed && choiceForState(id,resumeState).noTimeLimit) {
+      gamePropSession.canceled=true;
+      toast('时间沙漏适用于有倒计时的困难模式，本次保留道具');
+    }
+    if (gamePropSession && !gamePropSession.committed && !gamePropSession.canceled) {
+      if (!commitGameProp()) { startCover.textContent='开始游戏'; return; }
+    }
     gameStarted = true;
     gamePaused = false;
     firstMoverAwaitingUserAction = !!(needsFirstMoverChoice(id) && savedState && savedState.firstMover && !storedState && !savedState.userActed);
     gameAccumulatedMs = Math.max(0, Number(resumeState?.durationMs || 0));
     gamePetRewardNextMs = Math.max(nextPetGameRewardThreshold(gameAccumulatedMs), Number(resumeState?.petRewardNextMs || 0) || 0);
+    gachaNextTimeRewardMs = (Math.floor(gameAccumulatedMs / (10 * 60 * 1000)) + 1) * (10 * 60 * 1000);
     gameActiveStartedAt = Date.now();
     startGameDurationRewardTimer();
     hideGamePauseOverlay();
@@ -11836,6 +12418,7 @@ export async function initWanbanXiaowu(options = {}) {
     if (id === 'paopao') startPaopao(resumeState);
     if (modularFactory) activeGameController = modularFactory(resumeState, modularGameEnvironment(id));
     if (id === 'numberklotski') activeGameController = createNumberKlotskiGame(resumeState, modularGameEnvironment(id));
+    if (id === 'nonogram') activeGameController = createNonogramGame(resumeState, modularGameEnvironment(id));
     if (id === 'game1010') startGame1010(resumeState);
     if (id === 'turkey') startTurkey(resumeState);
     if (id === 'spider') startSpider(resumeState);
@@ -11858,6 +12441,9 @@ export async function initWanbanXiaowu(options = {}) {
     if (id === 'westernchess') startWesternChess(resumeState);
     if (id === 'chinesechess') startChineseChess(resumeState);
     if (id === 'tetris') startTetris(resumeState);
+    renderGamePropBanner();
+    installGamePropRuntime(id);
+    armGamePropInput(id);
     scheduleFitGameSurface();
     afterNextPaint(() => {
       if (currentGame !== id || !gameStarted) return;
@@ -11868,6 +12454,7 @@ export async function initWanbanXiaowu(options = {}) {
   function modularGameEnvironment(id) {
     return {
       root:qs('#wb-gamebox'),
+      props:{has:gamePropHas,pending:gamePropPending,once:gamePropOnce,onStart:gamePropOnStart,flag:gamePropFlag},
       document:getHostDocument(),
       window:getHostWindow(),
       save:(state, force) => saveProgress(id, state, force && !deferImmediateProgressWrites ? { immediate:true } : undefined),
@@ -12033,7 +12620,10 @@ export async function initWanbanXiaowu(options = {}) {
       const back = qs('#wb-first-choice-back', mask); if (back) back.onclick = renderChoice;
       qsa('[data-gesture]', mask).forEach(btn => btn.onclick = () => {
         const user = btn.dataset.gesture;
-        const ta = gestures[Math.floor(Math.random() * gestures.length)][0];
+        const index = gestures.findIndex(gesture => gesture[0] === user);
+        const ta = game === 'tictactoe' && gamePropActive('先手特权')
+          ? gestures[(index + (Math.random() < .7 ? 2 : 1)) % 3][0]
+          : gestures[Math.floor(Math.random() * gestures.length)][0];
         const label = v => ({ rock:'👊', scissors:'✌', paper:'👋' }[v] || v);
         const win = (user === 'rock' && ta === 'scissors') || (user === 'scissors' && ta === 'paper') || (user === 'paper' && ta === 'rock');
         const body = qs('#wb-first-body', mask);
@@ -12084,7 +12674,8 @@ function showGameRecords(game, page) {
 	    const theater = recordFavoriteTheaterText(r);
 	    const title = r && r.favoriteTheater && r.favoriteTheater.title ? r.favoriteTheater.title : '收藏的小剧场';
 	    const regen = r && r.id && r.log ? '<button class="wb-btn wb-log-regen" id="wb-log-regen-in-modal" title="重新生成日志" style="min-height:24px;padding:2px 7px;">↻</button>' : '';
-	    const body = '<div class="wb-section-title" style="font-size:12px;margin-bottom:6px;display:flex;align-items:center;gap:6px;">游戏日志' + regen + '</div>' + markdownTextHTML(log) + (theater ? '<div class="wb-section-title" style="font-size:12px;margin:12px 0 6px;">' + esc(title) + '</div>' + markdownTextHTML(theater) : '');
+	    const sourceNote = r && r.logSource === 'local' && r.logError ? '<div class="wb-api-status" style="margin:0 0 8px;font-size:11px;">本地日志（AI失败原因：' + esc(r.logError) + '）</div>' : '';
+	    const body = sourceNote + '<div class="wb-section-title" style="font-size:12px;margin-bottom:6px;display:flex;align-items:center;gap:6px;">游戏日志' + regen + '</div>' + markdownTextHTML(log) + (theater ? '<div class="wb-section-title" style="font-size:12px;margin:12px 0 6px;">' + esc(title) + '</div>' + markdownTextHTML(theater) : '');
 	    const doc = getHostDocument(); const old = qs('#wb-text-mask', doc); if (old) old.remove(); const mask = doc.createElement('div'); mask.className = modalMaskClass(); mask.id = 'wb-text-mask';
 	    mask.innerHTML = '<div class="wb-modal wb-summary-modal"><div class="wb-modal-title">游戏日志</div><div class="wb-api-status wb-text-segments" style="max-height:420px;overflow:auto;">' + body + '</div><div class="wb-actions" style="margin-top:12px;justify-content:flex-end;"><button class="wb-btn" id="wb-text-close">关闭</button></div></div>';
 	    appendModalMask(mask);
@@ -12234,7 +12825,21 @@ function showGameRecords(game, page) {
 	    const normalizedScoreText = String(rec.scoreText || '').replace(new RegExp(String(roleName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), '{{char}}').replace(new RegExp('TA' + '赢', 'g'), '{{char}}赢').replace(/TA/g, '{{char}}');
 	    const theaterText = String(theaterInfo.text || (rec.favoriteTheater && rec.favoriteTheater.text) || '').trim();
 	    const prompt = [(logCfg.breakLimitPrompt || '').trim(), specialLanguageRequirement('log', logCfg), ...(promptTemplates().gameLog || PROMPT_TEMPLATES.gameLog),'游戏：' + ((GAME_META[game] || {}).name || game),'','游戏情况（记录表字段，均为 user 视角）：\n' + gameLogSituation(game, rec) + '\n' + gameLogFieldRules(game, roleName),'','原始结算文本：\n' + normalizedScoreText,'','结果：\n' + formatRecordResultForPrompt(rec.result),'','用时：\n' + formatDuration(rec.durationMs),'','本局详细过程数据：\n' + gameLogDetailText(game, rec),'','本局触发过的角色语录：\n' + lineEventLogText(rec.lineEvents),'','本局触发的小剧场主题：\n' + (theaterInfo.title || '角色互动小剧场'),'','本局小剧场触发条件：\n' + (theaterInfo.condition || theaterConditionForSpecial(game, theaterInfo.special || '', roleName)),'','本局实际小剧场内容：\n' + (theaterText || '无'),'','当前游戏全部特殊小剧场规则：\n' + gameTheaterConditionRules(game, roleName),'','前几次同角色同游戏日志：\n' + (recentGameLogs(game, roleKeyOf(logCfg) || roleName) || '无'),'','陪伴者：\n' + roleName,'','角色描述：\n' + currentCharDescription(logCfg),'','世界背景：\n' + (selectedWorldText(logCfg) || '无'),'','大总结：\n' + (selectedSummaryText(logCfg) || '无')].filter(Boolean).join('\n');
-	    let log = fallback; try { log = await callApiText(logCfg, prompt, promptTemplates().systems.gameLog || PROMPT_TEMPLATES.systems.gameLog, undefined, undefined, { includeRoleContext:false }); } catch(e) { toast('日志生成失败，已使用本地日志'); } updateRecord(game, recordId, { log }, true); return log;
+	    let log = fallback;
+    try {
+      log = await callApiText(logCfg, prompt, promptTemplates().systems.gameLog || PROMPT_TEMPLATES.systems.gameLog, undefined, undefined, { includeRoleContext:false });
+    } catch(e) {
+      // Game records must remain usable when an external model is unavailable.
+      // Keep the local summary, but expose the actual reason instead of the
+      // unhelpful generic "generation failed" message.
+      const reason = String(e?.message || e || '未知 API 错误').replace(/\s+/g, ' ').trim().slice(0, 180);
+      console.warn('[玩伴小屋] game log API failed; using local log:', e);
+      updateRecord(game, recordId, { log:fallback, logSource:'local', logError:reason }, true);
+      toast('AI日志失败，已使用本地日志：' + reason);
+      return fallback;
+    }
+    updateRecord(game, recordId, { log, logSource:'ai', logError:'' }, true);
+    return log;
   }
   function queuePendingGameReward(reward) {
     if (typeof reward !== 'function') return;
@@ -12348,6 +12953,7 @@ function showGameRecords(game, page) {
         : { special:'', title:'无', condition:gameOverSettings.companion && gameOverSettings.theaterEnabled ? (allowDrawTheater ? '本局未触发小剧场。普通小剧场仅有60%概率触发；特殊小剧场未命中。' : '本局为平局，当前游戏不触发平局小剧场。') : '小剧场未开启。', allRules:gameTheaterConditionRules(game, rec.companion) };
       rec.lineEvents = settlement.lineEvents;
       rec.theaterInfo = theaterInfo;
+      try { gachaAwardGame(game, outcome, theaterInfo); } catch (_) {}
       stageRecordsSave(recorded.all, game);
       if (!gameStarted && currentGame === game) currentRoundTheaterInfo = theaterInfo;
       queuePendingGameReward(recorded.reward);
@@ -12457,7 +13063,7 @@ function showGameRecords(game, page) {
         return { skipped:true, reason:apiFailed, output:rawOutput || apiFailed, debug:apiDebug };
       }
     }
-    if (!saveCompleteTheaterPack(game, jobs, pack, targetRole)) {
+    if (!await saveCompleteTheaterPack(game, jobs, pack, targetRole)) {
       const reason = '生成成功，但小剧场未能写入浏览器存储' + (lastStorageWriteError ? '：' + lastStorageWriteError : '');
       theaterGenerationFailures[failKey] = reason;
       if (opts.skipOnApiFailure) return { skipped:true, reason, output:rawOutput || JSON.stringify(pack, null, 2), debug:apiDebug };
@@ -12511,15 +13117,8 @@ function showGameRecords(game, page) {
 	        }
 	        if (!data) data = fallbackGenerated(game, promptCfg);
 	        const generatedWordBank = game === 'wordguess' && Array.isArray(data.word_bank) ? data.word_bank.map(normalizeWordGuessRoundData).filter(Boolean) : null;
-	        const previousLines = game === 'wordguess' ? roleLines() : null;
-	        const previousWordBank = game === 'wordguess' ? loadJSON(STORAGE_WORD_GUESS_BANK, {}) : null;
 	        data = normalizeGeneratedLines(game, data, preset);
-	        if (!saveRoleLineSetForName(game, preset, preset, data)) throw new Error('语录写入后校验失败' + (lastStorageWriteError ? '：' + lastStorageWriteError : ''));
-	        if (generatedWordBank && generatedWordBank.length && !saveWordGuessBank(generatedWordBank, preset)) {
-	          saveRoleLines(previousLines);
-	          saveJSON(STORAGE_WORD_GUESS_BANK, previousWordBank);
-	          throw new Error('我说你猜题库未能完整写入，本次语录已回滚');
-	        }
+	        if (!await saveRoleLineSetForName(game, preset, preset, data, generatedWordBank)) throw new Error('语录或题库未能写入浏览器存储' + (lastStorageWriteError ? '：' + lastStorageWriteError : ''));
 	        if (generatedWordBank && generatedWordBank.length) saveWordGuessBankSource('role');
 	        renderLinePresetSelect(game);
       }
@@ -12760,10 +13359,10 @@ function showGameRecords(game, page) {
     box.innerHTML='<div class="wb-bj"><div class="wb-bj-top"><div class="wb-bj-title">21点 · <span id="bj-level">第1关</span><small id="bj-target">目标 300</small><button class="wb-bj-point-toggle" id="bj-point-toggle" type="button">显示点数</button></div><div class="wb-bj-total" id="bj-total">总分 0</div></div><div class="wb-bj-table"><div class="wb-bj-playerbar"><div class="wb-bj-avatar" id="bj-char-av">'+(avatar?'<img src="'+esc(avatar)+'" alt="">':esc(charName.slice(0,1)))+'</div><div class="wb-bj-name"><span id="bj-char-name">'+esc(charName)+'</span><small id="bj-personality">冷静</small><span class="wb-bj-streak" id="bj-char-streak"></span></div><div class="wb-bj-score" id="bj-char-score">0 / 300</div><div class="wb-bj-progress char"><span id="bj-char-fill"></span></div></div><div><div class="wb-bj-hand" id="bj-char-hand"></div><div class="wb-bj-points" id="bj-char-points">?</div></div><div class="wb-bj-mid"><div class="wb-bj-status" id="bj-status">准备发牌</div><div><div class="wb-bj-deck"><i></i><i></i><i></i></div><div style="text-align:center;margin-top:2px;">牌堆</div></div></div><div><div class="wb-bj-points" id="bj-user-points">0</div><div class="wb-bj-hand" id="bj-user-hand"></div></div><div class="wb-bj-playerbar user"><div class="wb-bj-name">你<span class="wb-bj-streak" id="bj-user-streak"></span></div><div class="wb-bj-score" id="bj-user-score">0 / 300</div><div class="wb-bj-progress user"><span id="bj-user-fill"></span></div></div><div class="wb-bj-tools"><button class="wb-bj-tool" data-tool="hint">💡 提示<span class="badge" id="bj-hint-left">2</span></button><button class="wb-bj-tool" data-tool="peek">👁 偷看<span class="badge" id="bj-peek-left">1</span></button><button class="wb-bj-tool" data-tool="undo">↩ 反悔<span class="badge" id="bj-undo-left">1</span></button><button class="wb-bj-tool" data-tool="protect">◇ 护牌<span class="badge" id="bj-protect-left">0</span></button></div><div class="wb-bj-actions"><button class="wb-bj-action wb-bj-hit" id="bj-hit">要牌</button><button class="wb-bj-action wb-bj-stand" id="bj-stand">停牌</button></div></div></div>';
     qs('#bj-hit').onclick=()=>playerHit(); qs('#bj-stand').onclick=()=>playerStand(); qs('#bj-point-toggle').onclick=()=>{ st.showPoints=!st.showPoints; draw(); }; qsa('.wb-bj-tool',box).forEach(b=>b.onclick=()=>useTool(b.dataset.tool));
     function newDeck(){ const a=[]; SUITS.forEach(s=>RANKS.forEach(r=>a.push({s,r,id:r+s}))); return shuffleArray(a); }
-    function val(c){ return c.r==='A'?11:(/[JQK]/.test(c.r)?10:+c.r); }
-    function handValue(h){ let total=0, aces=0; h.forEach(c=>{ total+=val(c); if(c.r==='A') aces++; }); let soft=aces>0; while(total>21&&aces){ total-=10; aces--; } soft=aces>0; return { total, soft, bust:total>21, bj:h.length===2&&total===21, exact21:total===21 }; }
+    function val(c){ if(Number.isFinite(c.adjustedValue))return c.adjustedValue; return c.r==='A'?11:(/[JQK]/.test(c.r)?10:+c.r); }
+    function handValue(h){ let total=0, aces=0; h.forEach(c=>{ total+=val(c); if(c.r==='A'&&!Number.isFinite(c.adjustedValue)) aces++; }); let soft=aces>0; while(total>21&&aces){ total-=10; aces--; } soft=aces>0; return { total, soft, bust:total>21, bj:h.length===2&&total===21, exact21:total===21 }; }
     function scoreClass(v){ if(v.bust) return 'bust'; if(v.total===21) return 'gold'; if(v.total>=18) return 'good'; return ''; }
-    function cardHTML(c, hidden){ if(hidden) return '<div class="wb-bj-card back"></div>'; const red=c.s==='♥'||c.s==='♦'; return '<div class="wb-bj-card '+(red?'red':'')+'"><div class="corner"><span>'+c.r+'</span><span>'+c.s+'</span></div><div class="pip">'+c.s+'</div></div>'; }
+    function cardHTML(c, hidden){ if(hidden) return '<div class="wb-bj-card back"></div>'; const red=c.s==='♥'||c.s==='♦'; return '<div class="wb-bj-card '+(red?'red':'')+'"><div class="corner"><span>'+(Number.isFinite(c.adjustedValue)?c.adjustedValue:c.r)+'</span><span>'+c.s+'</span></div><div class="pip">'+c.s+'</div></div>'; }
     function save(force){ if(!over) saveProgress('blackjack', Object.assign({}, st, { peek:false, lastDraw:null }), force ? { immediate:true } : undefined); }
     save = registerLegacyGameSave('blackjack', save);
     function draw(){ const target=st.target; const root=qs('.wb-bj',box); if(root) root.classList.toggle('show-points',!!st.showPoints); const toggle=qs('#bj-point-toggle',box); if(toggle){ toggle.textContent=st.showPoints?'隐藏点数':'显示点数'; toggle.classList.toggle('active',!!st.showPoints); } qs('#bj-level').textContent='第'+st.level+'关'; qs('#bj-target').textContent='目标 '+target; qs('#bj-total').textContent='总分 '+String(st.total).replace(/\B(?=(\d{3})+(?!\d))/g,','); qs('#bj-personality').textContent=st.level>=8?'认真起来了':(st.level>=3?st.personality:''); qs('#bj-char-score').textContent=st.charScore+' / '+target; qs('#bj-user-score').textContent=st.userScore+' / '+target; qs('#bj-char-fill').style.width=Math.min(100,st.charScore/target*100)+'%'; qs('#bj-user-fill').style.width=Math.min(100,st.userScore/target*100)+'%'; qs('#bj-user-streak').textContent=st.userStreak>=2?'🔥 ×'+st.userStreak:''; qs('#bj-char-streak').textContent=st.charStreak>=2?'🔥 ×'+st.charStreak:''; const reveal=st.phase==='char'||st.phase==='settle'||st.peek||st.charDone; patchElementHTML(qs('#bj-char-hand'),st.char.map((c,i)=>cardHTML(c,i===1&&!reveal)).join('')); patchElementHTML(qs('#bj-user-hand'),st.user.map(c=>cardHTML(c,false)).join('')); const uv=handValue(st.user), cv=handValue(st.char); const up=qs('#bj-user-points'), cp=qs('#bj-char-points'); up.textContent=uv.bust?'爆牌 '+uv.total:(uv.total===21?'21!':uv.total); up.className='wb-bj-points '+scoreClass(uv); cp.textContent=reveal?(cv.bust?'爆牌 '+cv.total:(cv.total===21?'21!':charName+' · '+cv.total)):(st.char[0]?'可见：'+handValue([st.char[0]]).total:'?'); cp.className='wb-bj-points '+(reveal?scoreClass(cv):''); const playerOn=st.phase==='player'&&!busy&&!over; qs('#bj-hit').disabled=!playerOn; qs('#bj-stand').disabled=!playerOn; [['hint',2],['peek',1],['undo',1],['protect',st.level>=3?1:0]].forEach(([k])=>{ const btn=qs('[data-tool="'+k+'"]',box); if(btn) btn.disabled=busy||over||(st.tools?.[k]||0)<=0||(k!=='undo'&&st.phase!=='player')||(k==='undo'&&!st.lastDraw)||(k==='protect'&&st.protectReady); const badge=qs('#bj-'+k+'-left'); if(badge) badge.textContent=st.tools?.[k]||0; }); const p=qs('[data-tool="protect"]',box); if(p) p.classList.toggle('ready',!!st.protectReady); if(!busy) save(); }
@@ -12786,8 +13385,31 @@ function showGameRecords(game, page) {
         qs('#wb-bj-guess-black', mask).onclick=()=>pick('black');
       });
     }
-    async function startRound(){ busy=true; st.round++; st.user=[]; st.char=[]; st.deck=newDeck(); st.phase='deal'; st.peek=false; st.peekWin=false; st.lastDraw=null; st.userDone=false; st.charDone=false; waitingUndo=false; clearUndoChoice(); await chooseBlackjackOrder(); st.phase='deal'; setStatus((st.tieBreak?'决胜局｜':'') + (st.firstMover==='user'?'你先手':charName+'先手') + '｜发牌中'); draw(); const seq=st.firstMover==='user'?['user','char','user','char']:['char','user','char','user']; for(const who of seq){ await delay(120); drawCard(who); draw(); } await delay(250); const u=handValue(st.user), c=handValue(st.char); if(u.bj||c.bj){ st.phase='settle'; draw(); if(u.bj&&c.bj) await settleRound('tie','双方 Blackjack｜平局',40,40,true); else if(u.bj){ st.details.blackjacks++; speak('blackjack','player_blackjack'); await settleRound('user','Blackjack！',150,0,true); } else { speak('blackjack','char_blackjack'); await settleRound('char','Char Blackjack',0,150,true); } return; } if(st.firstMover==='char'){ busy=false; await charTurn(); } else { st.phase='player'; busy=false; setStatus('你的回合'); draw(); } }
-    async function playerHit(){ if(st.phase!=='player'||busy) return; if(handValue(st.user).total>=19) speak('blackjack','risky_hit'); busy=true; const before=st.user.slice(); const c=drawCard('user'); st.lastDraw={card:c,before}; draw(); await delay(220); const v=handValue(st.user); if(st.protectReady){ st.protectReady=false; st.details.protectUsed++; st.tools.protect=Math.max(0,st.tools.protect||0); if(v.bust){ st.user=before; st.lastDraw=null; speak('blackjack','protect'); toastMid('护牌生效'); busy=false; draw(); return; } }
+    async function startRound(){ busy=true; st.round++; st.user=[]; st.char=[]; st.deck=newDeck();  st.phase='deal'; st.peek=false; st.peekWin=false; st.lastDraw=null; st.userDone=false; st.charDone=false; waitingUndo=false; clearUndoChoice(); await chooseBlackjackOrder();
+      if (!save.isActive()) return;
+      if (gamePropHas('开局好牌')) improveOpeningHand(st.firstMover==='user'?0:1);
+      st.phase='deal'; setStatus((st.tieBreak?'决胜局｜':'') + (st.firstMover==='user'?'你先手':charName+'先手') + '｜发牌中'); draw(); const seq=st.firstMover==='user'?['user','char','user','char']:['char','user','char','user']; for(const who of seq){ await delay(120); drawCard(who); draw(); } await delay(250); const u=handValue(st.user), c=handValue(st.char); if(u.bj||c.bj){ st.phase='settle'; draw(); if(u.bj&&c.bj) await settleRound('tie','双方 Blackjack｜平局',40,40,true); else if(u.bj){ st.details.blackjacks++; speak('blackjack','player_blackjack'); await settleRound('user','Blackjack！',150,0,true); } else { speak('blackjack','char_blackjack'); await settleRound('char','Char Blackjack',0,150,true); } return; } if(st.firstMover==='char'){ busy=false; await charTurn(); } else { st.phase='player'; busy=false; setStatus('你的回合'); draw(); } }
+    function improveOpeningHand(first){
+      const good=(a,b)=>{const total=handValue([a,b]).total;return total>=18&&total<=20;};
+      if(good(st.deck[first],st.deck[first+2]))return;
+      const pairs=[];
+      const available=st.deck.filter((_,index)=>index!==1-first&&index!==3-first);
+      for(let i=0;i<available.length;i++)for(let j=i+1;j<available.length;j++)if(good(available[i],available[j]))pairs.push([available[i],available[j]]);
+      const remaining=available.length*(available.length-1)/2;
+      const boost=.1/Math.max(.1,1-pairs.length/remaining);
+      if(!pairs.length||Math.random()>=boost)return;
+      const [a,b]=pairs[Math.floor(Math.random()*pairs.length)];
+      const place=(card,index)=>{const from=st.deck.indexOf(card);[st.deck[from],st.deck[index]]=[st.deck[index],st.deck[from]];};
+      place(a,first); place(b,first+2);
+    }
+    async function playerHit(){ if(st.phase!=='player'||busy) return; if(handValue(st.user).total>=19) speak('blackjack','risky_hit'); busy=true; const before=st.user.slice(); const c=drawCard('user'); st.lastDraw={card:c,before}; draw(); await delay(220); if(!save.isActive())return; let v=handValue(st.user);
+      if(v.total===22&&gamePropOnce('防爆护盾','rescue')){
+        c.adjustedValue=val(c)-1;
+        v=handValue(st.user);
+        st.details.protectUsed++;
+        toastMid('防爆护盾：最后一张牌减 1 点');
+      }
+      if(st.protectReady){ st.protectReady=false; st.details.protectUsed++; st.tools.protect=Math.max(0,st.tools.protect||0); if(v.bust){ st.user=before; st.lastDraw=null; speak('blackjack','protect'); toastMid('护牌生效'); busy=false; draw(); return; } }
       if(st.user.length>=6&&!v.bust) st.details.sixCard=true;
       if(v.exact21){ st.details.exact21++; speak('blackjack','player_21'); toastMid('21！'); draw(); await delay(500); busy=false; playerStand(); return; }
       if(v.bust){ st.details.busts++; st.details.consecutiveBusts++; if(st.peekWin) st.details.peekBust=true; if(st.details.consecutiveBusts>=3) st.details.tripleBust=true; speak('blackjack','player_bust'); draw(); if((st.tools.undo||0)>0){ showUndoChoice(); return; } await delay(700); await settleRound('char','玩家爆牌',0,100,false); return; }
@@ -12861,7 +13483,7 @@ function showGameRecords(game, page) {
     const MODES = ['up','down','left','right','hCenter','hOut','vCenter'];
     const MODE_TEXT = { none:'完全静止', up:'向上移动', down:'向下移动', left:'向左靠拢', right:'向右靠拢', hCenter:'水平向中心集中', hOut:'水平向外侧分散', vCenter:'垂直向中心集中' };
     const delay = ms => new Promise(r=>setTimeout(r,ms));
-    let st = null, selected = null, busy = false, over = false, timer = null, lastTick = Date.now(), hintPair = null, linePath = null, lineKind = '', idle8 = false, idle15 = false, frozenLeft = 0, warned30 = false, pendingRemovals = 0, fadingTiles = new Map();
+    let st = null, selected = null, busy = false, over = false, timer = null, propIdle=gamePropHas('发呆提示'), lastInputAt=Date.now(), lastTick = Date.now(), hintPair = null, linePath = null, lineKind = '', idle8 = false, idle15 = false, frozenLeft = 0, warned30 = false, pendingRemovals = 0, fadingTiles = new Map();
     const timedToolMarkup = '<button class="wb-link-tool" data-tool="freeze"><i>❄</i><span class="name">冻结</span><span class="badge" id="ll-freeze-left">1</span></button><button class="wb-link-tool" data-tool="magic"><i>✦</i><span class="name">消除</span><span class="badge" id="ll-magic-left">0</span></button>';
     box.innerHTML = '<div class="wb-link"><div class="wb-link-top"><div class="wb-link-level"><small>当前关卡</small><b id="ll-level">第 1 关</b></div><div class="wb-link-progress"><div id="ll-progress-text">本关 0 / 1800</div><div class="wb-link-bar"><div class="wb-link-fill" id="ll-fill"></div></div></div><div class="wb-link-total"><small>累计总分</small><b id="ll-total">0</b></div><div class="wb-link-time" id="ll-time">⏱ 01:30</div></div><div class="wb-link-boardwrap"><div class="wb-link-board" id="ll-board"></div></div><div class="wb-link-tools' + (noTimeLimit ? ' simple' : '') + '"><button class="wb-link-tool" data-tool="hint"><i>💡</i><span class="name">提示</span><span class="badge" id="ll-hint-left">2</span></button><button class="wb-link-tool" data-tool="shuffle"><i>⇄</i><span class="name">洗牌</span><span class="badge" id="ll-shuffle-left">1</span></button>' + (noTimeLimit ? '' : timedToolMarkup) + '</div><div class="wb-link-rule" id="ll-rule">本关规则：完全静止</div></div>';
     const linkBoard = qs('#ll-board', box);
@@ -12871,12 +13493,14 @@ function showGameRecords(game, page) {
       event.preventDefault();
       clickTile(+tile.dataset.r, +tile.dataset.c);
     };
+    box.addEventListener('pointerdown',()=>{lastInputAt=Date.now();});
+    box.addEventListener('click',()=>{lastInputAt=Date.now();});
     linkBoard.onpointerdown = handleLinkTile;
     linkBoard.onclick = event => { if (!getHostWindow().PointerEvent) handleLinkTile(event); };
     qsa('.wb-link-tool', box).forEach(b => b.onclick = () => useTool(b.dataset.tool));
     function detailsBase(){ return { score:0, level:1, maxCombo:0, comboTimeBonus:0, comboTimeAwards:0, hintUsed:0, shuffleUsed:0, freezeUsed:0, magicUsed:0, deadShuffles:0, deadShufflesInLevel:0, fastClear:false, lastSecond:false, completedAll:false, clearLevels:0, reviveUsed:0 }; }
     function updateBest(){ const key=SCRIPT_ID + '_linklinkBest_v1', old=safeObject(loadJSON(key,{})); saveJSON(key,{ score:Math.max(Number(old.score||0),st.totalScore||0), level:Math.max(Number(old.level||0),st.level||1), maxCombo:Math.max(Number(old.maxCombo||0),st.maxCombo||0) }); }
-    function newState(){ return Object.assign({ level:1, totalScore:0, levelScore:0, combo:0, maxCombo:0, lastSuccessAt:0, tools:{hint:2,shuffle:1,freeze:noTimeLimit?0:1,magic:0}, board:[], details:detailsBase(), used:{hint:0,shuffle:0,freeze:0,magic:0}, pairsCleared:0, mode:'none', startedAt:Date.now(), timeLeft:90, reviveLeft:5 }, choiceSavePatch('linklink', choice)); }
+    function newState(){ return Object.assign({ level:1, totalScore:0, levelScore:0, combo:0, maxCombo:0, lastSuccessAt:0, tools:{hint:2,shuffle:1,freeze:noTimeLimit?0:1,magic:0}, board:[], details:detailsBase(), used:{hint:0,shuffle:0,freeze:0,magic:0}, pairsCleared:0, mode:'none', startedAt:Date.now(), timeLeft:90+((gamePropHas('时间沙漏')||gamePropPending('时间沙漏'))?10:0), reviveLeft:5 }, choiceSavePatch('linklink', choice)); }
     function save(force){ if(!over && st && pendingRemovals===0 && !busy) saveProgress('linklink', Object.assign({}, st, { selected:null }), force ? { immediate:true } : undefined); }
     save = registerLegacyGameSave('linklink', save);
     const comboTimeBonusFor = combo => (combo >= 3 && combo % 3 === 0 ? 2 : 0);
@@ -12897,8 +13521,8 @@ function showGameRecords(game, page) {
     function adjacentSameScore(b, rows, cols){ let n=0; for(let r=0;r<rows;r++) for(let c=0;c<cols;c++){ const v=b[r][c]; if(!v||v==='#') continue; if(c+1<cols&&b[r][c+1]===v) n++; if(r+1<rows&&b[r+1][c]===v) n++; } return n; }
     function countLegalPairs(b=st.board){ const pairs=[]; for(let r1=0;r1<st.rows;r1++) for(let c1=0;c1<st.cols;c1++){ const v=b[r1][c1]; if(!v||v==='#') continue; for(let r2=r1;r2<st.rows;r2++) for(let c2=0;c2<st.cols;c2++){ if(r1===r2&&c2<=c1) continue; if(b[r2][c2]===v){ const path=findPath({r:r1,c:c1},{r:r2,c:c2},b); if(path) pairs.push({a:{r:r1,c:c1},b:{r:r2,c:c2},path}); } } } return pairs; }
     function levelIndex(n){ return Math.min(12, Math.max(1, Number(n || st?.level || 1))) - 1; }
-    function startLevel(n){
-      const lv=LEVELS[levelIndex(n)], stones=stonePositions(lv.rows,lv.cols,lv.stones||0); st.rows=lv.rows; st.cols=lv.cols; st.level=n; st.levelScore=0; st.timeLeft=noTimeLimit?Infinity:lv.time; st.initialTime=noTimeLimit?Infinity:lv.time; st.target=lv.target || Math.floor(lv.tiles/2)*100; st.tools={hint:2,shuffle:1,freeze:noTimeLimit?0:1,magic:noTimeLimit?0:(n>=5?1:0)}; st.used={hint:0,shuffle:0,freeze:0,magic:0}; st.combo=0; st.lastSuccessAt=0; st.pairsCleared=0; st.deadShufflesInLevel=0; warned30=false; frozenLeft=0; pendingRemovals=0; fadingTiles=new Map(); selected=null; hintPair=null; linePath=null; idle8=idle15=false;
+    function startLevel(n){ if(gamePropActive('发呆提示')) idle8=false;
+      const lv=LEVELS[levelIndex(n)], stones=stonePositions(lv.rows,lv.cols,lv.stones||0); st.rows=lv.rows; st.cols=lv.cols; st.level=n; st.levelScore=0; st.initialTime=noTimeLimit?Infinity:lv.time+(n===1&&gamePropHas('时间沙漏')?10:0); st.timeLeft=st.initialTime; st.target=lv.target || Math.floor(lv.tiles/2)*100; st.tools={hint:2,shuffle:1,freeze:noTimeLimit?0:1,magic:noTimeLimit?0:(n>=5?1:0)}; st.used={hint:0,shuffle:0,freeze:0,magic:0}; st.combo=0; st.lastSuccessAt=0; st.pairsCleared=0; st.deadShufflesInLevel=0; warned30=false; frozenLeft=0; pendingRemovals=0; fadingTiles=new Map(); selected=null; hintPair=null; linePath=null; idle8=idle15=false;
       st.mode = lv.mode==='randomFixed' ? randomMode() : (lv.mode==='switch5' ? randomMode() : lv.mode);
       let best=null, bestAdj=Infinity;
       for(let tries=0;tries<120;tries++){ const b=placePaired(lv.rows,lv.cols,lv.tiles,lv.icons,stones), legal=countLegalPairs(b).length, adj=adjacentSameScore(b,lv.rows,lv.cols); if(legal>=3&&adj<bestAdj){ best=b; bestAdj=adj; if(adj<=1) break; } if(!best&&legal>0) best=b; }
@@ -12923,9 +13547,17 @@ function showGameRecords(game, page) {
     st=state ? Object.assign(newState(), state, { selected:null }) : newState();
     if(noTimeLimit) st.timeLeft = st.initialTime = Infinity;
     st.reviveLeft = Math.max(0, Math.min(5, Number(st.reviveLeft == null ? 5 : st.reviveLeft))); if(!st.details) st.details=detailsBase(); if(!st.tools) st.tools={hint:2,shuffle:1,freeze:noTimeLimit?0:1,magic:noTimeLimit?0:(st.level>=5?1:0)}; if(noTimeLimit){ st.tools.freeze=0; st.tools.magic=0; } if(!st.used) st.used={hint:0,shuffle:0,freeze:0,magic:0}; if(state && st.board && st.board.length){ st.rows=st.rows||st.board.length; st.cols=st.cols||(st.board[0]||[]).length; st.level=Math.max(1,Number(st.level||1)); const lv=LEVELS[levelIndex(st.level)]; st.target=st.target||lv.target||Math.floor(lv.tiles/2)*100; st.initialTime=noTimeLimit?Infinity:(st.initialTime||lv.time); st.mode=st.mode||lv.mode||'none'; draw(); setScore('linklink', st.totalScore||0); } else startLevel(1); startLinkTimer(); save.setLifecycle?.({ pause:stopLinkTimer, resume:startLinkTimer }); save(true);
-    function startLinkTimer(){ if(timer||over||gamePaused||(noTimeLimit&&!st?.lastSuccessAt)) return; lastTick=Date.now(); timer=setInterval(tick,noTimeLimit?1000:250); linkLinkTimer=timer; }
+    function startLinkTimer(){ if(timer||over||gamePaused||(noTimeLimit&&!propIdle&&!st?.lastSuccessAt)) return; lastTick=Date.now(); timer=setInterval(tick,noTimeLimit?1000:250); linkLinkTimer=timer; }
     function stopLinkTimer(){ if(timer) clearInterval(timer); if(linkLinkTimer===timer) linkLinkTimer=null; timer=null; }
-    function tick(){ if(currentGame!=='linklink'||over){ stopLinkTimer(); return; } const now=Date.now(), dt=Math.min(.35,(now-lastTick)/1000); lastTick=now; if(gamePaused||busy) return; if(frozenLeft>0){ frozenLeft=Math.max(0,frozenLeft-dt); drawTools(); return; } if(!noTimeLimit){ st.timeLeft=Math.max(0,st.timeLeft-dt); if(st.timeLeft<=30&&!warned30){ warned30=true; speak('linklink','time_30'); } } if(st.lastSuccessAt){ const idle=(now-st.lastSuccessAt)/1000; if(idle>=8&&!idle8){ idle8=true; speak('linklink','random'); } if(idle>=15&&!idle15){ idle15=true; const h=qs('[data-tool="hint"]',box); h&&h.classList.add('hint'); setTimeout(()=>h&&h.classList.remove('hint'),900); if(noTimeLimit) stopLinkTimer(); } }
+    function tick(){ if(currentGame!=='linklink'||over){ stopLinkTimer(); return; } const now=Date.now(), dt=Math.min(.35,(now-lastTick)/1000); lastTick=now; if(gamePaused||busy) return; if(frozenLeft>0){ frozenLeft=Math.max(0,frozenLeft-dt); drawTools(); return; } if(!noTimeLimit){ st.timeLeft=Math.max(0,st.timeLeft-dt); if(st.timeLeft<=30&&!warned30){ warned30=true; speak('linklink','time_30'); } } if(st.lastSuccessAt){ const idle=(now-st.lastSuccessAt)/1000; if(idle>=8&&!idle8){ idle8=true; speak('linklink','random'); } if(idle>=15&&!idle15){ idle15=true; const h=qs('[data-tool="hint"]',box); h&&h.classList.add('hint'); setTimeout(()=>h&&h.classList.remove('hint'),900); if(noTimeLimit&&!propIdle) stopLinkTimer(); } }
+      if (propIdle && !hintPair && !pendingRemovals && now-lastInputAt>=5000) {
+        const pair=countLegalPairs()[0];
+        lastInputAt=now;
+        if (pair) {
+          hintPair=pair; draw();
+          setTimeout(()=>{ if(save.isActive()&&hintPair===pair){hintPair=null; draw();} },1200);
+        }
+      }
       if(!noTimeLimit){ drawTop(); save(); if(st.timeLeft<=0 && tilesLeft()>0) fail(); } }
     function inRange(r,c){ return r>=-1&&r<=st.rows&&c>=-1&&c<=st.cols; }
     function passable(r,c,b,a,z){ if(r===a.r&&c===a.c) return true; if(r===z.r&&c===z.c) return true; if(r<0||r>=st.rows||c<0||c>=st.cols) return true; return !b[r][c]; }
@@ -13101,13 +13733,38 @@ function showGameRecords(game, page) {
       if(countCombo){ if(total){ st.combo++; st.details.noClearStreak=0; if(st.combo>=2){ st.score+=50*(st.combo-1); showCombo(st.combo); } if(st.combo>=5) speak('turkey','combo_5'); } else { st.combo=0; st.details.noClearStreak++; if(st.details.noClearStreak>=8) speak('turkey','no_clear_8'); } st.details.maxCombo=Math.max(st.details.maxCombo,st.combo); }
       if(st.score>=1000&&!st.seen.s1000){st.seen.s1000=1;speak('turkey','score_1000');} if(st.score>=5000&&!st.seen.s5000){st.seen.s5000=1;speak('turkey','score_5000');} if(st.score>=3000&&!Object.keys(st.details.toolsUsed||{}).length) st.details.noTool3000=true; return total; }
     function addGeneratedRow(row){ const bs=rowBlocks(row); const hasOne=bs.some(b=>b.len===1), occ=bs.reduce((a,b)=>a+b.len,0); st.noOneRows=hasOne?0:(st.noOneRows||0)+1; st.fourRows=bs.some(b=>b.len===4)?((st.fourRows||0)+1):0; const bad=!hasOne&&occ>=6; st.details.badRows=(st.details.badRows||[]).concat(bad?1:0).slice(-5); if(st.details.badRows.length===5&&st.details.badRows.filter(Boolean).length>=4) st.details.badLuck=true; st.blocks.push(...bs); }
-    function addRow(){ const topBefore=highest(); st.blocks.forEach(b=>b.row--); const needOne=st.noOneRows>=4 || highest()<=1; const bs=rowBlocks(9,{needOne}); const hasOne=bs.some(b=>b.len===1), occ=bs.reduce((a,b)=>a+b.len,0); st.noOneRows=hasOne?0:(st.noOneRows||0)+1; st.fourRows=bs.some(b=>b.len===4)?((st.fourRows||0)+1):0; const bad=!hasOne&&occ>=6; st.details.badRows=(st.details.badRows||[]).concat(bad?1:0).slice(-5); if(st.details.badRows.length===5&&st.details.badRows.filter(Boolean).length>=4) st.details.badLuck=true; st.blocks.push(...bs); if(st.blocks.some(b=>b.row<0)){ gameOver(); return; } if(topBefore===0&&!over) speak('turkey','top_row'); else if(highest()<=2&&!st.seen.top3){ st.seen.top3=1; speak('turkey','top_3'); } }
+    function addRow(){
+      const topBefore=highest();
+      const target=topBefore===0&&st.blocks.find(block=>block.row===0&&block.len>1);
+      if(target&&gamePropOnce('防顶死炸弹','rescue')){
+        st.blocks=st.blocks.filter(block=>block!==target).concat(Array.from({length:target.len},(_,i)=>({...target,id:rid(),col:target.col+i,len:1,split:true})));
+        gravity(); draw(); save(); return;
+      }
+      st.blocks.forEach(b=>b.row--);
+      const needOne=st.noOneRows>=4 || highest()<=1;
+      const bs=st.nextRow||rowBlocks(9,{needOne});
+      st.nextRow=null; const hasOne=bs.some(b=>b.len===1), occ=bs.reduce((a,b)=>a+b.len,0); st.noOneRows=hasOne?0:(st.noOneRows||0)+1; st.fourRows=bs.some(b=>b.len===4)?((st.fourRows||0)+1):0; const bad=!hasOne&&occ>=6; st.details.badRows=(st.details.badRows||[]).concat(bad?1:0).slice(-5); if(st.details.badRows.length===5&&st.details.badRows.filter(Boolean).length>=4) st.details.badLuck=true; st.blocks.push(...bs); if(st.blocks.some(b=>b.row<0)){ gameOver(); return; } if(topBefore===0&&!over) speak('turkey','top_row'); else if(highest()<=2&&!st.seen.top3){ st.seen.top3=1; speak('turkey','top_3'); } }
     function normalizeStartBoard(){ gravity(); if(!st.blocks.length) for(let r=7;r<10;r++) addGeneratedRow(r); }
     function refillToThreeRows(){ gravity(); const rows=Array.from(new Set(st.blocks.map(b=>b.row))).sort((a,b)=>a-b); const keepRows=rows.slice(-1); if(keepRows.length){ st.blocks=st.blocks.filter(b=>b.row===keepRows[0]).map(b=>Object.assign(b,{row:7})); for(let r=8;r<10;r++) addGeneratedRow(r); } else { st.blocks=[]; for(let r=7;r<10;r++) addGeneratedRow(r); } }
     async function refillIfAlmostClear(){ if(over) return false; gravity(); if(occupiedRows()>1) return false; st.score+=300; st.details.amazingClear=true; st.details.clearAllCount=(st.details.clearAllCount||0)+1; showCombo('竟然全部消除 +300'); for(let attempt=0;attempt<3&&!over&&occupiedRows()<=1;attempt++){ refillToThreeRows(); draw(); await delay(360); if(!turkeyIsActive()) return true; await settle(false); if(!turkeyIsActive()) return true; gravity(); } if(!over&&occupiedRows()<=1){ refillToThreeRows(); draw(); } return true; }
     async function afterMove(wasTop){ const cleared=await settle(true); if(!turkeyIsActive()) return; if(wasTop&&cleared>=2&&!over) st.details.clutch=true; const refilled=cleared ? await refillIfAlmostClear() : false; if(!turkeyIsActive()) return; if(!refilled){ addRow(); if(!over){ await animateTurkeyRowPush(); if(!turkeyIsActive()) return; await settle(false); if(!turkeyIsActive()) return; await refillIfAlmostClear(); if(!turkeyIsActive()) return; } } draw(); save(); }
     function gameOver(){ over=true; setScore('turkey',Math.max(scores().turkey||0,st.score)); speak('turkey','gameover'); draw(); setTimeout(()=>showGameOver('turkey','游戏结束','本局分数：'+st.score+'分，消除'+st.details.clearedLines+'行',{outcome:'score',score:st.score},{details:Object.assign({},st.details,{score:st.score,moves:st.moves})}),350); }
-    function draw(){ const board=turkeyBoard; if(!board?.isConnected) return; const cell=turkeyCellSize(); board.style.setProperty('--tk-cell',cell+'px'); const high=highest(), filled=high>=H?0:H-high, dangerClass=high<=0?'critical':high<=1?'danger':high<=3?'warn':'safe'; qs('#tk-danger').className='wb-turkey-danger-bar '+dangerClass; patchElementHTML(qs('#tk-danger'), Array.from({length:10},(_,i)=>'<span class="'+(i<filled?'on':'')+'"></span>').join('')); qs('#tk-danger-text').textContent=dangerClass==='safe'?'安全':dangerClass==='warn'?'注意':'危险'; qs('#tk-hint').textContent=toolHint(); [['#tk-score',st.score],['#tk-lines',st.details.clearedLines],['#tk-combo',st.combo||0],['#tk-moves',st.moves||0],['#tk-thunder',st.tools.thunder],['#tk-stardust',st.tools.stardust],['#tk-hammer',st.tools.hammer]].forEach(([a,b])=>{const el=qs(a);if(el)el.textContent=b;}); qsa('.wb-turkey-tool',box).forEach(b=>{b.classList.toggle('active',selectedTool===b.dataset.tool); b.disabled=(st.tools[b.dataset.tool]||0)<=0;}); renderTurkeyBlocks(cell); }
+    function draw(){
+      const board=turkeyBoard;
+      if(!board?.isConnected) return;
+      if(gamePropHas('预览增强')){
+        st.nextRow ||= rowBlocks(9);
+        let preview=qs('#tk-next-row',box);
+        if(!preview){
+          preview=getHostDocument().createElement('div');
+          preview.id='tk-next-row';
+          preview.className='wb-prop-turkey-next';
+          preview.setAttribute('aria-label','下一行预览');
+          board.after(preview);
+        }
+        const colors=['#3a91c5','#68a84a','#e49c43','#ae72ca'];
+        patchElementHTML(preview,st.nextRow.map(block=>'<span style="grid-column:'+(block.col+1)+' / span '+block.len+';background:'+colors[block.len-1]+'">'+block.len+'</span>').join(''));
+      } const cell=turkeyCellSize(); board.style.setProperty('--tk-cell',cell+'px'); const high=highest(), filled=high>=H?0:H-high, dangerClass=high<=0?'critical':high<=1?'danger':high<=3?'warn':'safe'; qs('#tk-danger').className='wb-turkey-danger-bar '+dangerClass; patchElementHTML(qs('#tk-danger'), Array.from({length:10},(_,i)=>'<span class="'+(i<filled?'on':'')+'"></span>').join('')); qs('#tk-danger-text').textContent=dangerClass==='safe'?'安全':dangerClass==='warn'?'注意':'危险'; qs('#tk-hint').textContent=toolHint(); [['#tk-score',st.score],['#tk-lines',st.details.clearedLines],['#tk-combo',st.combo||0],['#tk-moves',st.moves||0],['#tk-thunder',st.tools.thunder],['#tk-stardust',st.tools.stardust],['#tk-hammer',st.tools.hammer]].forEach(([a,b])=>{const el=qs(a);if(el)el.textContent=b;}); qsa('.wb-turkey-tool',box).forEach(b=>{b.classList.toggle('active',selectedTool===b.dataset.tool); b.disabled=(st.tools[b.dataset.tool]||0)<=0;}); renderTurkeyBlocks(cell); }
     function renderTurkeyBlocks(cell){
       const live=new Set(st.blocks.map(block=>block.id));
       turkeyBlockElements.forEach((element,id)=>{ if(!live.has(id)){ element.remove(); turkeyBlockElements.delete(id); } });
@@ -13199,6 +13856,10 @@ function showGameRecords(game, page) {
     const resumed = !!(state && Array.isArray(state.cols));
     let st = resumed ? Object.assign(initial(), state) : initial();
     st.cols = st.cols.map(col => (Array.isArray(col) ? col : []).map(c => Object.assign({}, c, { face:c.face !== false })));
+    if (!resumed && gamePropHas('开局翻牌')) {
+      const covered=st.cols.flatMap(column=>column.filter(card=>!card.face).slice(-1));
+      shuffleArray(covered).slice(0,2).forEach(card=>{card.face=true;});
+    }
     st.deck = Array.isArray(st.deck) ? st.deck : makeBatch();
     st.completed = Array.isArray(st.completed) ? st.completed : [];
     st.tools = Object.assign({ undo:1, eliminate:5 }, st.tools || {});
@@ -13461,7 +14122,7 @@ function showGameRecords(game, page) {
     }
     function drawDealCardForCol(col, forceMovable){
       const bad=st.details.badDeals || 0;
-      const assistRate=Math.min(.72, .4 + bad*.18);
+      const assistRate=Math.min(.72, .4 + bad*.18)+(gamePropHas('顺子磁场')?.15:0);
       const wants=dealWantsForCol(col);
       const smart=(forceMovable || Math.random()<assistRate) ? (takeDeckMatch(wants, forceMovable) || takeDeckMatch(wants, false)) : null;
       const card=smart || takeRandomDealCard(col);
@@ -13703,7 +14364,7 @@ function showGameRecords(game, page) {
     const game1010View = getHostWindow();
     const rand = n => Math.floor(Math.random() * n);
     const normalizePiece = p => p && Array.isArray(p.shape) ? p : makePiece();
-    function makePiece() { return { shape:shapes[rand(shapes.length)].map(x => x.slice()), color:palette[rand(palette.length)], used:false }; }
+    function makePiece() { const shape=gamePropHas('小块偏爱')&&Math.random()<.1/(1-1/shapes.length)?[[0,0]]:shapes[rand(shapes.length)].map(x => x.slice()); return { shape, color:palette[rand(palette.length)], used:false }; }
     function newBatch() { pieces = [makePiece(), makePiece(), makePiece()]; }
     if (pieces.length !== 3) newBatch(); else pieces = pieces.map(normalizePiece);
     function pieceBounds(shape) {
@@ -13720,7 +14381,7 @@ function showGameRecords(game, page) {
       for (let r=0;r<N;r++) for (let col=0;col<N;col++) if (canPlace(piece, r, col)) return true;
       return false;
     }
-    function blocked() { return pieces.filter(p => p && !p.used).some(p => !pieceFits(p)); }
+    function blocked() { const remaining=pieces.filter(p=>p&&!p.used); return remaining.length>0 && remaining.every(p=>!pieceFits(p)); }
     function save() { saveProgress('game1010', { grid, pieces, score, regen, hammers, details, seen }); }
     save = registerLegacyGameSave('game1010', save, () => {
       game1010View.removeEventListener('resize', onResize);
@@ -13777,6 +14438,14 @@ function showGameRecords(game, page) {
       if (theme === 'arcade') return { bg1:'#FFFFFF', bg2:'#D8F0FF', frame:'#E5F4FF', frame2:'#FFFDF8', cellA:'#FFFDF8', cellB:'#F3FAFF', edge:'#E4F4FF', corner:'#FCEAF1', line:'rgba(95,168,215,.18)', dot:'rgba(95,168,215,.14)' };
       if (theme === 'spring') return { bg1:'#F4F1D3', bg2:'#D8EDB2', frame:'#B98A54', frame2:'#F6E7C8', cellA:'#F6E7C8', cellB:'#EAF6D4', edge:'#D8EDB2', corner:'#E3C56A', line:'rgba(76,59,42,.18)', dot:'rgba(111,168,90,.18)' };
       if (theme === 'cyber') return { bg1:'#101A1D', bg2:'#0D1512', frame:'#14201B', frame2:'#24352D', cellA:'#14201B', cellB:'#101A1D', edge:'#1b2c28', corner:'rgba(255,79,163,.20)', line:'rgba(25,211,197,.20)', dot:'rgba(241,232,91,.18)' };
+      if (theme === 'candy') return { bg1:'#fffefa', bg2:'#ffe9e5', frame:'#f2b3bd', frame2:'#fffafa', cellA:'#fff9fb', cellB:'#fff0ee', edge:'#f7d9dc', corner:'#ffe0e4', line:'rgba(228,125,142,.18)', dot:'rgba(228,125,142,.12)' };
+      if (theme === 'market') return { bg1:'#fff8e9', bg2:'#e8d3ae', frame:'#b9956a', frame2:'#fff4de', cellA:'#fff8e9', cellB:'#f1e6d2', edge:'#d6b68a', corner:'#e8d3ae', line:'rgba(126,83,44,.20)', dot:'rgba(169,92,60,.14)' };
+      if (theme === 'botanical') return { bg1:'#fffef7', bg2:'#e7f0d8', frame:'#b5c7a0', frame2:'#f7faef', cellA:'#fffef7', cellB:'#edf2df', edge:'#dbe8c7', corner:'#e7f0d8', line:'rgba(113,155,97,.18)', dot:'rgba(217,137,156,.14)' };
+      if (theme === 'pet') return { bg1:'#fcfeff', bg2:'#dceef8', frame:'#a9cfe1', frame2:'#ffffff', cellA:'#f8fcff', cellB:'#eef6fb', edge:'#f2b19e', corner:'#dceef8', line:'rgba(94,159,193,.18)', dot:'rgba(239,158,133,.14)' };
+      if (theme === 'fantasy') return { bg1:'#24204a', bg2:'#171632', frame:'#625a9a', frame2:'#302b5b', cellA:'#24204a', cellB:'#211d43', edge:'#625a9a', corner:'rgba(199,163,255,.18)', line:'rgba(110,214,209,.22)', dot:'rgba(199,163,255,.18)' };
+      if (theme === 'cottage') return { bg1:'#fffaf2', bg2:'#ead8bd', frame:'#c7a47d', frame2:'#f5eee4', cellA:'#fffaf2', cellB:'#eadbc3', edge:'#ead8bd', corner:'#ead8bd', line:'rgba(168,111,78,.18)', dot:'rgba(124,154,114,.14)' };
+      if (theme === 'aquarium') return { bg1:'#f8fffe', bg2:'#cceeea', frame:'#82c6c4', frame2:'#dff4f1', cellA:'#f5fffe', cellB:'#e8f7f5', edge:'#b8e5df', corner:'#cceeea', line:'rgba(32,143,154,.18)', dot:'rgba(240,163,88,.16)' };
+      if (theme === 'moon') return { bg1:'#211f31', bg2:'#141521', frame:'#5b536f', frame2:'#302b43', cellA:'#211f31', cellB:'#1b1929', edge:'#3d3651', corner:'rgba(194,135,168,.18)', line:'rgba(141,168,219,.20)', dot:'rgba(238,233,243,.16)' };
       if (theme === 'tavern') {
         const pal = canvasThemePalette();
         return { bg1:pal.top, bg2:pal.bottom, frame:pal.mid, frame2:pal.top, cellA:pal.top, cellB:pal.mid, edge:pal.mid, corner:pal.border, line:pal.grid, dot:pal.pattern };
@@ -13859,7 +14528,7 @@ function showGameRecords(game, page) {
     }
     function checkEnd() {
       const isBlocked = blocked();
-      if (isBlocked && regen <= 0 && hammers <= 0) {
+      if (isBlocked && gamePropHas('自动清行') && grid.some(row=>row.some(Boolean)) && gamePropOnce('自动清行','rescue') && clearLeastFilledLine(grid,N)){ details.clearedLines++; draw(); save(); return false; } if (isBlocked && regen <= 0 && hammers <= 0) {
         details.toolExhaustLose = Number(details.lastToolPlacement) === Number(details.placements || 0);
         endGame();
         return true;
@@ -13958,6 +14627,8 @@ function showGameRecords(game, page) {
     let popping = [];
     let score = Number(state?.score || 0), shots = Number(state?.shots || 0), pushes = Number(state?.pushes || 0), shotsSincePush = Number(state?.shotsSincePush ?? (Number(state?.shots || 0) % Math.max(5, 10 - Math.floor(Number(state?.pushes || 0) / 2)))), bombs = Math.max(0, Math.min(5, Number(state?.bombs == null ? 5 : state.bombs)));
     let current = state?.current || '', next = state?.next || '', armedBomb = !!state?.armedBomb;
+    const propRainbow = gamePropActive('幸运彩球');
+    const rainbowReady = () => propRainbow && shots % 16 === 15;
     let flying = null, aiming = false, resolving = false, aimAngle = 0, over = false, raf = 0, aimRaf = 0, lastT = 0, finishTurnTimer = null, pendingTurnFinish = null;
     let seen = Object.assign({ aim:false, dangerTick:0, scoreMilestone:Math.floor(score/1000) }, state?.seen || {});
     let details = Object.assign({ shots:0, pushes:0, cleared:0, dropTotal:0, dangerCount:0, bombUsed:0, bombBad:false, highStreak:0, maxHighStreak:0, amazingClear:false, clearAllCount:0 }, state?.details || {});
@@ -14096,11 +14767,14 @@ function showGameRecords(game, page) {
       if (near && shots !== seen.dangerTick) { seen.dangerTick = shots; details.dangerCount++; speak('paopao','danger'); }
       if (bubbles.some(b => center(b.r,b.c,b).y + R >= lineY)) endGame();
     }
-    function resolveAt(slot, color, isBomb) {
+    function resolveAt(slot, color, isBomb, hitBubble) {
       if (over || resolving) return;
       resolving = true;
       flying = null;
-      const b = { r:slot.r, c:slot.c, color:isBomb ? 'bomb' : color };
+      const targets = color === 'rainbow' && !isBomb
+        ? neighbors(slot.r, slot.c).map(([r,c]) => byKey().get(key(r,c))).filter(Boolean) : [];
+      const target = hitBubble && targets.includes(hitBubble) ? hitBubble : targets[0];
+      const b = { r:slot.r, c:slot.c, color:isBomb ? 'bomb' : color === 'rainbow' ? (target?.color || current) : color };
       bubbles.push(b);
       let gained = 0, clearCount = 0, dropCount = 0, bombRemoved = 0;
       if (isBomb) {
@@ -14171,6 +14845,13 @@ function showGameRecords(game, page) {
     function roundRectPaopao(ctx,x,y,w,h,r){ if(ctx.roundRect){ ctx.beginPath(); ctx.roundRect(x,y,w,h,r); } else { ctx.beginPath(); ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r); ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h); ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r); ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y); } }
     function drawBubble(x,y,color,scale) {
       scale = scale || 1; const rr = R * scale;
+      if (color === 'rainbow') {
+        const rainbow = ctx.createLinearGradient(x-rr,y-rr,x+rr,y+rr);
+        ['#ff6865','#ffcf5a','#61d9a7','#62b4ff','#b578fa'].forEach((stop, index) => rainbow.addColorStop(index / 4, stop));
+        ctx.fillStyle=rainbow; ctx.beginPath(); ctx.arc(x,y,rr*.9,0,Math.PI*2); ctx.fill();
+        ctx.fillStyle='#fff'; ctx.font='900 '+Math.round(rr*.82)+'px sans-serif'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('✦',x,y+1);
+        return;
+      }
       const base = color === 'bomb' ? palette.bomb : palette[color];
       const grad = ctx.createRadialGradient(x-rr*.28,y-rr*.32,rr*.18,x,y,rr*.98);
       grad.addColorStop(0, shade(base, .18)); grad.addColorStop(.62, base); grad.addColorStop(1, shade(base, -.16));
@@ -14225,9 +14906,9 @@ function showGameRecords(game, page) {
       const arcR = R * 2.45;
       ctx.strokeStyle='rgba(111,141,154,.34)'; ctx.lineWidth=Math.max(3, R*.22); ctx.lineCap='round';
       ctx.beginPath(); ctx.arc(launch.x, launch.y, arcR, Math.PI * .25, Math.PI * .75, true); ctx.stroke(); ctx.lineCap='butt';
-      drawBubble(launch.x, launch.y, armedBomb ? 'bomb' : current, .88);
+      drawBubble(launch.x, launch.y, rainbowReady() && !flying && !resolving ? 'rainbow' : armedBomb ? 'bomb' : current, .88);
       const nextX = launch.x + arcR * .88, nextY = launch.y - arcR * .32;
-      drawBubble(nextX, nextY, next, .52);
+      drawBubble(nextX, nextY, propRainbow && shots % 16 === 14 && !flying && !resolving ? 'rainbow' : next, .52);
       if (flying) drawBubble(flying.x, flying.y, flying.bomb ? 'bomb' : flying.color, 1);
     }
     function update(dt) {
@@ -14243,7 +14924,7 @@ function showGameRecords(game, page) {
           if (flying.x >= W - boardPad - R) { flying.x = W - boardPad - R; flying.vx *= -1; }
           const hitTop = flying.y <= boardPad + R;
           const hitBubble = bubbles.find(b => { const p=center(b.r,b.c,b); return Math.hypot(p.x-flying.x,p.y-flying.y) <= hitDistance(); });
-          if (hitTop || hitBubble) resolveAt(nearestSlot(flying.x, flying.y, hitBubble), flying.color, flying.bomb);
+          if (hitTop || hitBubble) resolveAt(nearestSlot(flying.x, flying.y, hitBubble), flying.color, flying.bomb, hitBubble);
         }
       }
       falling.forEach(f => { f.vy += .22; f.y += f.vy; });
@@ -14268,7 +14949,7 @@ function showGameRecords(game, page) {
       setAim(e);
       aiming = false;
       cancelAimDraw();
-      const shotColor = current, shotBomb = armedBomb;
+      const shotColor = rainbowReady() ? 'rainbow' : current, shotBomb = armedBomb && !rainbowReady();
       flying = { x:launch.x, y:launch.y, vx:Math.sin(aimAngle), vy:-Math.cos(aimAngle), color:shotColor, bomb:shotBomb };
       current = next;
       next = randomColor();
@@ -14279,12 +14960,18 @@ function showGameRecords(game, page) {
       draw();
       ensureAnimationFrame();
     }
-    function updateBombUI(){ const el=qs('#wb-paopao-bombs'); if(el) el.textContent=bombs; const btn=qs('#wb-paopao-bomb'); if(btn){ btn.disabled=over||flying||resolving||bombs<=0; btn.classList.toggle('primary', armedBomb); } updateSwapUI(); }
-    function updateSwapUI(){ const btn=qs('#wb-paopao-swap'); if(btn){ const disabled=over||flying||resolving||aiming||armedBomb; btn.disabled=disabled; btn.style.opacity=disabled ? '.32' : '.9'; btn.style.cursor=disabled ? 'default' : 'pointer'; } }
+    function updateBombUI(){ const el=qs('#wb-paopao-bombs'); if(el) el.textContent=bombs; const btn=qs('#wb-paopao-bomb'); if(btn){ btn.disabled=over||flying||resolving||rainbowReady()||bombs<=0; btn.classList.toggle('primary', armedBomb); } updateSwapUI(); }
+    function updateSwapUI(){ const btn=qs('#wb-paopao-swap'); if(btn){ const disabled=over||flying||resolving||aiming||armedBomb||rainbowReady(); btn.disabled=disabled; btn.style.opacity=disabled ? '.32' : '.9'; btn.style.cursor=disabled ? 'default' : 'pointer'; } }
     c.addEventListener('pointerdown', startAim); c.addEventListener('pointermove', moveAim); c.addEventListener('pointerup', fire); c.addEventListener('pointercancel', () => { aiming=false; cancelAimDraw(); draw(); });
     qs('#wb-paopao-bomb').onclick = () => { if(gamePaused||over||flying||resolving||bombs<=0) return; armedBomb = !armedBomb; if(armedBomb){ bombs--; speak('paopao','bomb'); } else bombs++; updateBombUI(); save(); draw(); };
     qs('#wb-paopao-swap').onclick = e => { e.preventDefault(); if(gamePaused||over||flying||resolving||aiming||armedBomb) return; const old=current; current=next; next=old || randomColor(); updateSwapUI(); save(); draw(); };
-    resize(); updateBombUI(); setScore('paopao', score); checkDanger(); save(); draw();
+    resize();
+    if (gamePropOnce('开局清理','openingClear')) {
+      const bottom = bubbles.slice().sort((a,b) => b.r - a.r || a.c - b.c).slice(0,2);
+      popBubbles(bottom, true);
+    }
+    if (rainbowReady() && armedBomb) { armedBomb=false; bombs=Math.min(5,bombs+1); }
+    updateBombUI(); setScore('paopao', score); checkDanger(); save(); draw();
     ensureAnimationFrame();
     function onResize() { if (save.isActive()) { resize(); draw(); } }
     getHostWindow().addEventListener('resize', onResize, { passive:true });
@@ -14297,6 +14984,7 @@ function showGameRecords(game, page) {
 	    box.innerHTML = '<div class="wb-snake-shell control-mode-' + controlMode + (controlMode !== 'keys' ? ' controls-hidden' : '') + '"><div class="wb-touch-togglebar"><button class="wb-btn wb-control-mode-btn" id="wb-snake-toggle-keys" type="button"></button></div><div class="wb-snake-playfield"><canvas class="wb-canvas wb-snake-canvas" id="wb-canvas" width="420" height="420"></canvas><div class="wb-snake-controls" aria-label="贪吃蛇方向键"><button class="wb-btn wb-arcade-btn up" data-dir="up" type="button" title="上" aria-label="上"></button><button class="wb-btn wb-arcade-btn left" data-dir="left" type="button" title="左" aria-label="左"></button><button class="wb-btn wb-arcade-btn down" data-dir="down" type="button" title="下" aria-label="下"></button><button class="wb-btn wb-arcade-btn right" data-dir="right" type="button" title="右" aria-label="右"></button></div></div></div>';
     const c = qs('#wb-canvas'), ctx = c.getContext('2d'), n = 21, size = 20;
     let snake = Array.isArray(state?.snake) && state.snake.length ? state.snake : [{x:10,y:10}];
+    const propWallShield = gamePropActive('防撞安全帽');
     let dir = state?.dir || {x:1,y:0}, next = state?.next || dir, food = validFood(state?.food) ? state.food : randFood(), score = state?.score || 0, dead = false;
     let turnCount = state?.turnCount || 0, lastTurnSpeakAt = state?.lastTurnSpeakAt || 0;
     let snakeStats = state?.details || { fruits:Math.floor(score / 10), turnsSinceFruit:0, maxTurnsBetweenFruits:0, nearFoodPasses:0, deathReason:'' };
@@ -14341,7 +15029,13 @@ function showGameRecords(game, page) {
     });
     function snakeDelay(){ return Math.max(90, 160 - Math.floor(score / 10) * 6); }
     function scheduleSnake(){ if(!dead && !gamePaused && !snakeTimer) snakeTimer = setTimeout(stepSnake, snakeDelay()); }
-    function stepSnake(){ snakeTimer=null; if(dead||gamePaused) return; dir = next; const h = {x: snake[0].x + dir.x, y: snake[0].y + dir.y}; const hitWall=h.x<0||h.y<0||h.x>=n||h.y>=n, hitBody=snake.some(s=>s.x===h.x&&s.y===h.y); if(hitWall||hitBody){ dead=true; snakeStats.deathReason = hitWall ? '撞墙' : '撞身子'; speak('snake','gameover'); showGameOver('snake', '游戏结束', '本局分数：' + score + '分', null, { score, details:snakeStats }); return; } const nearWall=h.x<=1||h.y<=1||h.x>=n-2||h.y>=n-2, nearSelf=snake.slice(1).some(s=>Math.abs(s.x-h.x)+Math.abs(s.y-h.y)<=1); if((nearWall||nearSelf) && Math.random()<.08) speak('snake','close_call'); snake.unshift(h); if(h.x===food.x&&food.y===h.y){ score += 10; setScore('snake', score); const eaten = score/10; snakeStats.fruits = eaten; snakeStats.maxTurnsBetweenFruits = Math.max(snakeStats.maxTurnsBetweenFruits || 0, snakeStats.turnsSinceFruit || 0); snakeStats.turnsSinceFruit = 0; if(eaten===1) speak('snake','eat_1'); if([5,10,20].includes(eaten)) speak('snake','eat_'+eaten); if(eaten>1 && eaten%4===0) speak('snake','speed_up'); food=randFood(); } else { if(Math.abs(h.x-food.x)+Math.abs(h.y-food.y)<=2) snakeStats.nearFoodPasses = (snakeStats.nearFoodPasses || 0) + 1; snake.pop(); } draw(); save(); scheduleSnake(); }
+    function stepSnake(){ snakeTimer=null; if(dead||gamePaused) return; dir = next; const h = {x: snake[0].x + dir.x, y: snake[0].y + dir.y}; const hitWall=h.x<0||h.y<0||h.x>=n||h.y>=n, hitBody=snake.some(s=>s.x===h.x&&s.y===h.y); if(hitWall||hitBody){ if(hitWall&&propWallShield&&gamePropOnce('防撞安全帽','rescue')){
+      h.x=(h.x+n)%n; h.y=(h.y+n)%n;
+      if(snake.some(segment=>segment.x===h.x&&segment.y===h.y)){
+        dir=next={x:-dir.x,y:-dir.y};
+        snake.reverse(); draw(); save(); scheduleSnake(); return;
+      }
+    } else { dead=true; snakeStats.deathReason = hitWall ? '撞墙' : '撞身子'; speak('snake','gameover'); showGameOver('snake', '游戏结束', '本局分数：' + score + '分', null, { score, details:snakeStats }); return; } } const nearWall=h.x<=1||h.y<=1||h.x>=n-2||h.y>=n-2, nearSelf=snake.slice(1).some(s=>Math.abs(s.x-h.x)+Math.abs(s.y-h.y)<=1); if((nearWall||nearSelf) && Math.random()<.08) speak('snake','close_call'); snake.unshift(h); if((h.x===food.x&&food.y===h.y)||(gamePropHas('磁力舌头')&&(Math.abs(h.x-food.x)+Math.abs(h.y-food.y)<=1))){ score += 10; setScore('snake', score); const eaten = score/10; snakeStats.fruits = eaten; snakeStats.maxTurnsBetweenFruits = Math.max(snakeStats.maxTurnsBetweenFruits || 0, snakeStats.turnsSinceFruit || 0); snakeStats.turnsSinceFruit = 0; if(eaten===1) speak('snake','eat_1'); if([5,10,20].includes(eaten)) speak('snake','eat_'+eaten); if(eaten>1 && eaten%4===0) speak('snake','speed_up'); food=randFood(); } else { if(Math.abs(h.x-food.x)+Math.abs(h.y-food.y)<=2) snakeStats.nearFoodPasses = (snakeStats.nearFoodPasses || 0) + 1; snake.pop(); } draw(); save(); scheduleSnake(); }
     save.setLifecycle?.({
       pause(){ if(snakeTimer){ clearTimeout(snakeTimer); snakeTimer=null; } },
       resume(){ scheduleSnake(); }
@@ -14378,7 +15072,10 @@ function showGameRecords(game, page) {
       });
     }
 	    syncSnakeKeyToggle(); draw(); save();
-	  }
+
+    gamePropOnStart(()=>{if(gamePropHas('先天大蛇')){const h=snake[0];snake=[h,{x:(h.x-dir.x+n)%n,y:(h.y-dir.y+n)%n},{x:(h.x-2*dir.x+n)%n,y:(h.y-2*dir.y+n)%n}];score+=20;setScore('snake',score);draw();save();}});
+
+  }
 
   function start2048(state) {
     const box = qs('#wb-gamebox');
@@ -14414,9 +15111,9 @@ function showGameRecords(game, page) {
     if(modeBtn) modeBtn.onclick = () => { controlMode = nextControlMode(controlMode, ['swipe','tap']); draw(); save(); };
     function save(){ saveProgress('game2048', Object.assign({ board, score, seen, details, undoLeft, clearLeft, undoStack, controlMode }, choiceSavePatch('game2048', choice))); }
     save = registerLegacyGameSave('game2048', save);
-    function add(){ const empt=board.map((v,i)=>v?null:i).filter(v=>v!==null); if(empt.length) board[empt[Math.floor(Math.random()*empt.length)]] = Math.random()<.9?2:4; }
+    function add(){ const empt=board.map((v,i)=>v?null:i).filter(v=>v!==null); if(empt.length) board[empt[Math.floor(Math.random()*empt.length)]] = Math.random()<(gamePropHas('幸运刷新')?.25:.1)?4:2; }
     function rows(dir){ const r=[]; for(let y=0;y<N;y++) r.push(Array.from({length:N},(_,x)=>y*N+x)); if(dir==='right') r.forEach(a=>a.reverse()); if(dir==='up'||dir==='down'){ r.length=0; for(let x=0;x<N;x++) r.push(Array.from({length:N},(_,y)=>y*N+x)); if(dir==='down') r.forEach(a=>a.reverse()); } return r; }
-    function move(dir){ if (gamePaused) return; clearMode=false; const old=board.join(','), before=snapshot(), merged=[]; rows(dir).forEach(idx=>{ let vals=idx.map(i=>board[i]).filter(Boolean); for(let i=0;i<vals.length-1;i++) if(vals[i]===vals[i+1]){ vals[i]*=2; score+=vals[i]; merged.push(vals[i]); details.mergeCounts[vals[i]] = (details.mergeCounts[vals[i]] || 0) + 1; vals.splice(i+1,1); } while(vals.length<N) vals.push(0); idx.forEach((p,i)=>board[p]=vals[i]); }); if(board.join(',')!==old){ undoStack.push(before); if(undoStack.length > 3) undoStack.shift(); if(!seen.move){ seen.move=1; speak('game2048','move'); } const hit=merged.filter(v=>[64,128,256,512,1024,2048,4096,8192,16384,32768,65536].includes(v)).sort((a,b)=>b-a)[0]; if(hit > 2048) speak('game2048','tile_big'); else if(hit && DEFAULT_LINES.game2048['tile_'+hit]) speak('game2048','tile_'+hit); add(); const filled=board.filter(Boolean).length, crowded = Math.max(0, TOTAL - (N === 6 ? 5 : 1)); if(details.wasCrowded && filled<=Math.max(11, TOTAL - N - 1)){ details.crisisResolves++; details.wasCrowded=false; } if(filled>=crowded) details.wasCrowded=true; if(!seen.stuck && filled>=Math.max(13, TOTAL - N)){ seen.stuck=1; speak('game2048','stuck'); } if(!seen.gameover && !board.includes(0)){ seen.gameover=1; speak('game2048','gameover'); } draw(); save(); } if(!board.includes(0) && !canMove()) { if(!seen.gameover){ seen.gameover=1; speak('game2048','gameover'); save(); } details.finalCounts = board.reduce((m,v)=>{ if(v) m[v]=(m[v]||0)+1; return m; }, {}); const finalScore = scoreWithChoice('game2048', score, choice); showGameOver('game2048', '游戏结束', '本局分数：' + finalScore + '分（' + choice.title + '）', null, { maxTile: Math.max(...board), rawScore:score, difficulty:choice.title, details }); } }
+    function move(dir){ if (gamePaused) return; clearMode=false; const old=board.join(','), before=snapshot(), merged=[]; rows(dir).forEach(idx=>{ let vals=idx.map(i=>board[i]).filter(Boolean); for(let i=0;i<vals.length-1;i++) if(vals[i]===vals[i+1]){ vals[i]*=2; score+=vals[i]; merged.push(vals[i]); details.mergeCounts[vals[i]] = (details.mergeCounts[vals[i]] || 0) + 1; vals.splice(i+1,1); } while(vals.length<N) vals.push(0); idx.forEach((p,i)=>board[p]=vals[i]); }); if(board.join(',')!==old){ undoStack.push(before); if(undoStack.length > 3) undoStack.shift(); if(!seen.move){ seen.move=1; speak('game2048','move'); } const hit=merged.filter(v=>[64,128,256,512,1024,2048,4096,8192,16384,32768,65536].includes(v)).sort((a,b)=>b-a)[0]; if(hit > 2048) speak('game2048','tile_big'); else if(hit && DEFAULT_LINES.game2048['tile_'+hit]) speak('game2048','tile_'+hit); add(); const filled=board.filter(Boolean).length, crowded = Math.max(0, TOTAL - (N === 6 ? 5 : 1)); if(details.wasCrowded && filled<=Math.max(11, TOTAL - N - 1)){ details.crisisResolves++; details.wasCrowded=false; } if(filled>=crowded) details.wasCrowded=true; if(!seen.stuck && filled>=Math.max(13, TOTAL - N)){ seen.stuck=1; speak('game2048','stuck'); } if(!seen.gameover && !board.includes(0)){ seen.gameover=1; speak('game2048','gameover'); } draw(); save(); } if(!board.includes(0) && !canMove()) { if((gamePropHas('死里逃生')||gamePropPending('死里逃生'))&&gamePropOnce('死里逃生','rescue')){ const idx=board.map((v,i)=>v?{v,i}:null).filter(Boolean).sort((a,b)=>a.v-b.v)[0]?.i; if(idx!=null){board[idx]=0;draw();save();return;} } if(!seen.gameover){ seen.gameover=1; speak('game2048','gameover'); save(); } details.finalCounts = board.reduce((m,v)=>{ if(v) m[v]=(m[v]||0)+1; return m; }, {}); const finalScore = scoreWithChoice('game2048', score, choice); showGameOver('game2048', '游戏结束', '本局分数：' + finalScore + '分（' + choice.title + '）', null, { maxTile: Math.max(...board), rawScore:score, difficulty:choice.title, details }); } }
     function canMove(){ return rows('left').some(idx=>idx.some((p,i)=>i<N-1 && board[p]===board[idx[i+1]])) || rows('up').some(idx=>idx.some((p,i)=>i<N-1 && board[p]===board[idx[i+1]])); }
     function draw(){ setScore('game2048', scoreWithChoice('game2048', score, choice)); const mb=qs('#wb-2048-mode', box); if(mb) mb.textContent='模式：' + controlModeLabel(controlMode); grid2048.style.setProperty('--wb-2048-size', String(N)); patchElementHTML(grid2048, board.map((v,i)=>'<button type="button" class="wb-tile' + (clearMode && v ? ' clearable' : '') + '" data-i="' + i + '" style="background:' + tileColor(v) + ';font-size:' + (v>=10000?16:v>999?22:28) + 'px" ' + (!clearMode || !v ? 'disabled' : '') + '>' + (v||'') + '</button>').join('')); const ub=qs('#wb-2048-undo-left', box); if(ub) ub.textContent=String(undoLeft); const cb=qs('#wb-2048-clear-left', box); if(cb) cb.textContent=String(clearLeft); const undo=qs('#wb-2048-undo', box); if(undo) undo.disabled=gamePaused || undoLeft<=0 || !undoStack.length; const clear=qs('#wb-2048-clear', box); if(clear){ clear.disabled=gamePaused || clearLeft<=0 || !board.some(Boolean); clear.classList.toggle('active', clearMode); } }
     function tileColor(v){ return ({0:'#cdc0b6',2:'#eee4da',4:'#ead8c7',8:'#efb07e',16:'#ec9368',32:'#e87865',64:'#e95f51',128:'#e4c16d',256:'#dfb954',512:'#d7ac3f',1024:'#cfa02f',2048:'#9ccbbb',4096:'#8f7ad8',8192:'#6aa6d8',16384:'#5eb6a1',32768:'#9f7aea',65536:'#f59e0b'})[v] || '#40342f'; }
@@ -14425,6 +15122,7 @@ function showGameRecords(game, page) {
   function startTicTacToe(state) {
     const box = qs('#wb-gamebox');
     let b = Array.isArray(state?.b) && state.b.length === 9 ? state.b : Array(9).fill(''), over=false;
+    const propCenter=gamePropHas('中心引力');
     let taMoves = state?.taMoves || 0, nextCharLineAt = state?.nextCharLineAt || nextCharLineTurn(0);
     let details = state?.details || { rounds:0, userBlocks:{2:0,3:0,4:0}, charBlocks:{2:0,3:0,4:0} };
 	    let cheatLeft = Number.isInteger(state?.cheatLeft) ? state.cheatLeft : CHEAT_MAX, cheatAttempted = !!state?.cheatAttempted, undoStack = Array.isArray(state?.undoStack) ? state.undoStack : [];
@@ -14441,9 +15139,9 @@ function showGameRecords(game, page) {
 	    function save(){ saveProgress('tictactoe', { b, taMoves, nextCharLineAt, details, cheatLeft, cheatAttempted, undoStack }); }
     save = registerLegacyGameSave('tictactoe', save);
     function maybeCharNext(){ taMoves++; if(taMoves >= nextCharLineAt){ nextCharLineAt = nextCharLineTurn(taMoves); speak('tictactoe','char_next'); return true; } return false; }
-    function ai(skipLine){ const i = bestTic(b,'O') ?? bestTic(b,'X') ?? [4,0,2,6,8,1,3,5,7].find(i=>!b[i]); if(i!=null){ const block = bestTic(b,'X')===i; if(block) details.charBlocks[2]++; let spoke = !!skipLine; if(!spoke && block && Math.random()<.5){ spoke = true; speak('tictactoe','ai_block'); } b[i]='O'; details.rounds=b.filter(Boolean).length; if(!spoke) maybeCharNext(); } }
+    function ai(skipLine){ const opening=propCenter&&!b.some(Boolean)&&Math.random()<.5 ? [0,2,6,8][Math.floor(Math.random()*4)] : null; const i=opening ?? bestTic(b,'O') ?? bestTic(b,'X') ?? [4,0,2,6,8,1,3,5,7].find(i=>!b[i]); if(i!=null){ const block = bestTic(b,'X')===i; if(block) details.charBlocks[2]++; let spoke = !!skipLine; if(!spoke && block && Math.random()<.5){ spoke = true; speak('tictactoe','ai_block'); } b[i]='O'; details.rounds=b.filter(Boolean).length; if(!spoke) maybeCharNext(); } }
     function done(){ const w=winner3(b); if(w||b.every(Boolean)){ over=true; const rounds=b.filter(Boolean).length, meta={ lastMoveWin:rounds>=8, details:Object.assign(details,{rounds}) }; if(w==='X'){ { const curScore = scores().tictactoe; setScore('tictactoe', ((curScore && typeof curScore === 'object' ? curScore.user : curScore) || 0) + 1); } speak('tictactoe','user_win'); showGameOver('tictactoe', '你赢了', '本局分数：1胜，回合数：'+rounds, 'user_win', meta); } else if(w==='O') { speak('tictactoe','user_lose'); showGameOver('tictactoe', '游戏结束', '本局分数：0胜（失败），回合数：'+rounds, 'ta_win', meta); } else { speak('tictactoe','draw'); showGameOver('tictactoe', '平局', '本局分数：0胜（平局），回合数：'+rounds, 'draw', meta); } return true; } return false; }
-	    function draw(){ ticCells.forEach((c,i)=>c.textContent=b[i]); refreshCheatButton(box, cheatLeft, undoStack.length > 0, gamePaused||over); }
+	    function draw(){ if(propCenter&&b[4]===''&&b.includes('O')&&!b.includes('X')) box.classList.add('wb-prop-center-hint'); else box.classList.remove('wb-prop-center-hint'); ticCells.forEach((c,i)=>c.textContent=b[i]); refreshCheatButton(box, cheatLeft, undoStack.length > 0, gamePaused||over); }
   }
   function bestTic(b, m){ const wins=[[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]]; for(const w of wins){ const vals=w.map(i=>b[i]); if(vals.filter(v=>v===m).length===2 && vals.includes('')) return w[vals.indexOf('')]; } return null; }
   function winner3(b){ const wins=[[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]]; for(const w of wins) if(b[w[0]]&&b[w[0]]===b[w[1]]&&b[w[1]]===b[w[2]]) return b[w[0]]; return ''; }
@@ -14451,6 +15149,7 @@ function showGameRecords(game, page) {
   function startGomoku(state) {
     if (choiceForState('gomoku', state).id === 'endless') { startEndlessGomoku(state); return; }
     const box = qs('#wb-gamebox'), n=15;
+    const propDefense = gomokuPropDefense();
     let b = Array.isArray(state?.b) && state.b.length === n*n ? state.b : Array(n*n).fill(''), over=false;
     let turn = state?.turn === 'ta' || (!state?.b && state?.firstMover === 'ta') ? 'ta' : 'user';
     let aiTimer=0, pendingUserSpoke=false;
@@ -14463,9 +15162,10 @@ function showGameRecords(game, page) {
     if (!state?.b && state?.firstMover) speakFirstMover('gomoku', state.firstMover);
     draw(); save();
     qs('#wb-cheat', box).onclick = cheatUndo;
-    gomokuCells.forEach(cell => cell.onclick = () => {
-      const i=+cell.dataset.i;
+    gomokuCells.forEach(cell => cell.onclick = () => playUser(+cell.dataset.i));
+    function playUser(i, confirmed=false){
       if(gamePaused||over||turn!=='user'||b[i]) return;
+      if(!confirmed&&propDefense.confirm(b,n,i,()=>playUser(i,true)))return;
       pushUndo(); markFirstMoverUserAction();
       const userBlock=blockRank(b,n,i,'W',4);
       if(userBlock>=2) details.userBlocks[userBlock] = (details.userBlocks[userBlock] || 0) + 1;
@@ -14477,7 +15177,7 @@ function showGameRecords(game, page) {
       draw();
       if(done('B')) return;
       turn='ta'; draw(); save(); scheduleAi();
-    });
+    }
     function snapshot(){ return { b:b.slice(), turn, lastCharMove, taMoves, nextCharLineAt, details:cloneCheatState(details) }; }
 	    function pushUndo(){ cheatAttempted = false; undoStack = pushCheatUndo(undoStack, snapshot()); }
 	    function cheatUndo(){ if(gamePaused||over||turn!=='user'||cheatLeft<=0||!undoStack.length) return; if(cheatAttempted){ toastCheatAlreadyAttempted(); return; } cheatAttempted = true; if(cheatAttemptResult('gomoku', box, false) !== 'success'){ draw(); save(); return; } const snap=undoStack.pop(); restoreCheatSnapshot(snap, s=>{ b=s.b; turn=s.turn||'user'; lastCharMove=Number.isInteger(s.lastCharMove) ? s.lastCharMove : -1; taMoves=s.taMoves; nextCharLineAt=s.nextCharLineAt; details=s.details; }); cheatLeft--; details.cheatUsed = (details.cheatUsed || 0) + 1; draw(); save(); }
@@ -14502,9 +15202,10 @@ function showGameRecords(game, page) {
       turn='user'; draw(); if(!done('W')) save();
     }
     function done(m){ const rounds=b.filter(Boolean).length; details.rounds=rounds; details.gomokuMode='normal'; const meta={gomokuMode:'normal', details}; if(winG(b,n,m)){ over=true; if(m==='B'){ { const curScore = scores().gomoku; setScore('gomoku', ((curScore && typeof curScore === 'object' ? curScore.user : curScore) || 0) + 1); } speak('gomoku','user_win'); showGameOver('gomoku', '你赢了', '回合数：' + rounds, 'user_win', meta); } else { speak('gomoku','user_lose'); showGameOver('gomoku', '游戏结束', '回合数：' + rounds + '（失败）', 'ta_win', meta); } return true; } if(b.every(Boolean)){ over=true; speak('gomoku','draw'); showGameOver('gomoku', '平局', '回合数：' + rounds + '（平局）', 'draw', meta); return true; } return false; }
-	    function draw(){ const turnEl=qs('#wb-gomoku-turn', box); if(turnEl) turnEl.textContent=turn==='ta'?(displayCharNameForGame('gomoku')||'TA')+'思考中':'你'; const roleEl=qs('#wb-gomoku-stock', box); if(roleEl) roleEl.innerHTML='你 黑<br>' + esc(displayCharNameForGame('gomoku') || 'TA') + ' 白'; gomokuCells.forEach((c,i)=>{ c.className='wb-gcell' + (b[i]==='B'?' black':b[i]==='W'?' white':'') + (i===lastCharMove && b[i]==='W' ? ' char-last' : ''); }); refreshCheatButton(box, cheatLeft, undoStack.length > 0, gamePaused||over||turn!=='user'); }
+	    function draw(){ const warn=propDefense.warning(b,n,turn==='user'&&!over); const turnEl=qs('#wb-gomoku-turn', box); if(turnEl) turnEl.textContent=turn==='ta'?(displayCharNameForGame('gomoku')||'TA')+'思考中':'你'; const roleEl=qs('#wb-gomoku-stock', box); if(roleEl) roleEl.innerHTML='你 黑<br>' + esc(displayCharNameForGame('gomoku') || 'TA') + ' 白'; gomokuCells.forEach((c,i)=>{ c.className='wb-gcell' + (b[i]==='B'?' black':b[i]==='W'?' white':'') + (i===lastCharMove && b[i]==='W' ? ' char-last' : '')+(i===warn?' wb-prop-defense':''); }); refreshCheatButton(box, cheatLeft, undoStack.length > 0, gamePaused||over||turn!=='user'); }
   }
   function startEndlessGomoku(state) {
+    const propDefense = gomokuPropDefense();
     const box = qs('#wb-gamebox'), n=15, choice = choiceForState('gomoku', state);
     const ENDLESS_STOCK = 30;
     let b = Array.isArray(state?.b) && state.b.length === n*n ? state.b : Array(n*n).fill('');
@@ -14524,15 +15225,16 @@ function showGameRecords(game, page) {
     if (!state?.b && state?.firstMover) speakFirstMover('gomoku', state.firstMover);
     draw(); save();
     if(turn === 'ta' || pendingEat === 'ta') setTimeout(resumeTaTurn, state?.b ? 260 : 850);
-    gomokuCells.forEach(cell => cell.onclick = () => {
-      const i=+cell.dataset.i;
+    gomokuCells.forEach(cell => cell.onclick = () => playUser(+cell.dataset.i));
+    function playUser(i, confirmed=false){
       if(gamePaused||over||turn!=='user'||actionBusy) return;
       markFirstMoverUserAction();
       if(pendingEat === 'user'){ if(b[i] !== 'W') return; pushUndo(); eatAt('user', i); return; }
       if(b[i] || stock.user <= 0) return;
+      if(!confirmed&&propDefense.confirm(b,n,i,()=>playUser(i,true)))return;
       pushUndo();
       placeAt('user', i);
-    });
+    }
     qs('#wb-cheat', box).onclick = cheatUndo;
     qs('#wb-gomoku-stock-settings', box).onclick = changeStockLimit;
     function snapshot(){ return { b:b.slice(), turn, stockLimit, stock:cloneCheatState(stock), captured:cloneCheatState(captured), rounds, pendingEat, lastCharMove, details:cloneCheatState(details) }; }
@@ -14667,6 +15369,7 @@ function showGameRecords(game, page) {
       return true;
     }
     function draw(){
+      const warn=propDefense.warning(b,n,turn==='user'&&!over&&!pendingEat&&!actionBusy);
       const charName = displayCharNameForGame('gomoku') || 'TA';
       qs('#wb-gomoku-turn', box).textContent = pendingEat ? (pendingEat === 'user' ? '你吃子' : charName + '吃子') : (turn === 'user' ? '你' : charName);
       qs('#wb-gomoku-stock', box).innerHTML = esc(charName) + ' ' + stock.ta + '<br>你 ' + stock.user;
@@ -14676,9 +15379,43 @@ function showGameRecords(game, page) {
       const stockLocked = rounds >= 3 || over;
       if (stockButton) stockButton.style.display = stockLocked ? 'none' : '';
       qs('.wb-gomoku-info-endless', box)?.classList.toggle('stock-locked', stockLocked);
-      gomokuCells.forEach((c,i)=>{ c.className='wb-gcell' + (b[i]==='B'?' black':b[i]==='W'?' white':'') + (i===lastCharMove && b[i]==='W' ? ' char-last' : '') + (pendingEat === 'user' && !actionBusy && b[i] === 'W' ? ' eatable' : '') + (highlightLine.includes(i) ? ' recycle' : '') + (highlightEat === i ? ' eaten' : ''); });
+      gomokuCells.forEach((c,i)=>{ c.className='wb-gcell' + (b[i]==='B'?' black':b[i]==='W'?' white':'') + (i===lastCharMove && b[i]==='W' ? ' char-last' : '') + (pendingEat === 'user' && !actionBusy && b[i] === 'W' ? ' eatable' : '') + (highlightLine.includes(i) ? ' recycle' : '') + (highlightEat === i ? ' eaten' : '')+(i===warn?' wb-prop-defense':''); });
 	      refreshCheatButton(box, cheatLeft, undoStack.length > 0, gamePaused||over||actionBusy);
     }
+  }
+  function gomokuPropDefense(){
+    const warn=gamePropHas('危险预警'), confirm=gamePropHas('防手滑');
+    let warningIndex=Number(gamePropFlag('warningIndex')??-1);
+    let warningBoard=gamePropFlag('warningBoard')||'';
+    function look(board,size){
+      const wins=[], threats=[];
+      board.forEach((value,index)=>{
+        if(value||blockRank(board,size,index,'W',4)<2)return;
+        if(gomokuMoveWins(board,size,index,'W')) wins.push(index);
+        else if(gomokuPattern(board,size,index,'W')) threats.push(index);
+      });
+      return wins.length?wins:threats;
+    }
+    return {
+      warning(board,size,active){
+        if(!warn||!active)return -1;
+        const signature=board.map(value=>value||'-').join('');
+        if(signature===warningBoard)return warningIndex;
+        const danger=look(board,size);
+        if(!danger.length||!gamePropOnce('危险预警','warnings',2))return -1;
+        warningIndex=danger[0]; warningBoard=signature;
+        gamePropFlag('warningIndex',warningIndex);
+        gamePropFlag('warningBoard',warningBoard);
+        return warningIndex;
+      },
+      confirm(board,size,index,apply){
+        if(!confirm||gomokuMoveWins(board,size,index,'B'))return false;
+        const forced=gridThreatCells(board,size,'W',4);
+        if(forced.length!==1||forced[0]===index)return false;
+        showConfirm('确认落子','这个位置挡不住对方下一手五连。确定落子吗？',apply);
+        return true;
+      },
+    };
   }
   function bestGomoku(b,n,silent){ bestGomoku.lastSpoke = false; const empty=b.map((v,i)=>v?'':i).filter(v=>v!==''); if(empty.length===n*n){ const c=Math.floor(n/2); return c*n+c; } const win=empty.find(i=>gomokuMoveWins(b,n,i,'W')); if(win!=null) return win; const block=empty.find(i=>gomokuMoveWins(b,n,i,'B')); if(block!=null){ if(!silent){ bestGomoku.lastSpoke = true; speak('gomoku','ai_block'); } return block; } let best=-1, bestScore=-1; for(const i of empty){ let score=gomokuMoveScore(b,n,i,'W')*1.12 + gomokuMoveScore(b,n,i,'B')*.96 + gomokuCenterScore(n,i); if(score>bestScore){ bestScore=score; best=i; } } if(bestScore>=180 && !silent){ bestGomoku.lastSpoke = true; speak('gomoku','ai_block'); } return best; }
   function gomokuMoveWins(b,n,i,m){ b[i]=m; const ok=!!fiveLine(b,n,m,i).length; b[i]=''; return ok; }
@@ -14731,6 +15468,7 @@ function showGameRecords(game, page) {
   function startTerritory(state) {
     const box = qs('#wb-gamebox'), N = 5;
     const role = displayCharName();
+    const propWarn=gamePropActive('防送分提示');
     const makeH = () => Array.from({length:N+1}, () => Array(N).fill(''));
     const makeV = () => Array.from({length:N}, () => Array(N+1).fill(''));
     const makeO = () => Array.from({length:N}, () => Array(N).fill(''));
@@ -14772,7 +15510,7 @@ function showGameRecords(game, page) {
     function human(kind,r,c){ if(over||busy||turn!=='user') return; if(!isLegalEdge(kind,r,c)){ toast('要贴着已有线继续画'); return; } pushUndo(); markFirstMoverUserAction(); let userEvent = cellsFor(kind,r,c).some(([x,y]) => !owner[y][x] && sideCount(x,y) === 2) ? 'danger' : ''; const gained=applyEdge(kind,r,c,'user'); details.turnGains.push({side:'user', gain:gained}); if(gained){ chain += gained; if(!userEvent) userEvent = chain > 1 ? 'chain' : 'capture'; } else { chain = 0; if(!userEvent) userEvent = 'edge'; turn='ta'; } let spoke = !!userEvent && Math.random()<.5; if(spoke) speak('territory', userEvent); if(checkNoSafe(spoke)) spoke = true; draw(); save(); if(done()) return; if(turn==='ta'){ busy=true; setTimeout(() => robot(spoke), 520); } }
     function robot(skipLine){ if(over||turn!=='ta'||currentGame!=='territory') return; const edges=legalEdges(); if(!edges.length){ done(); return; } const completions=edges.filter(wouldComplete), safe=edges.filter(isSafe); const pool=completions.length ? completions : (safe.length ? safe : edges); const e=pool[Math.floor(Math.random()*pool.length)]; const charNext = shouldCharNext(); let spoke = !!skipLine; const gained=applyEdge(e[0],e[1],e[2],'ta'); details.turnGains.push({side:'ta', gain:gained}); if(checkNoSafe(spoke)) spoke = true; if(gained){ if(!spoke){ spoke = true; speak('territory','ta_capture'); } draw(); save(); if(done()) return; setTimeout(() => robot(spoke), 520); return; } turn='user'; chain=0; if(!spoke) speak('territory', charNext ? 'char_next' : 'user_turn'); busy=false; draw(); save(); done(); }
     function done(){ if(allEdges().length) return false; over=true; const charLabel=role; const rounds=claimedEdges().length, text='本局：你 '+userScore+' 格，'+charLabel+' '+taScore+' 格，回合数：'+rounds, meta={ userScore, taScore, details }; if(userScore>taScore){ const cur=scores().territory; setScore('territory', ((cur&&typeof cur==='object'?cur.user:cur)||0)+1); speak('territory','user_win'); showGameOver('territory','你赢了',text,'user_win',meta); } else if(taScore>userScore){ addTaWin('territory'); speak('territory','user_lose'); showGameOver('territory','游戏结束',text,'ta_win',meta); } else { speak('territory','draw'); showGameOver('territory','平局',text,'draw',meta); } return true; }
-	    function draw(){ const charLabel=role; const scoreEl=qs('#wb-score'); if(scoreEl) scoreEl.textContent='本局：你' + userScore + '/' + charLabel + taScore; const t=qs('#wb-territory-turn'); if(t) t.textContent=(turn==='user'?'你的回合':charLabel+'的回合') + (claimedEdges().length ? '，贴着已有线' : ''); const s=qs('#wb-territory-score'); if(s) s.textContent='你 '+userScore+' / '+charLabel+' '+taScore; refreshCheatButton(box, cheatLeft, undoStack.length > 0, gamePaused||over||busy); const board=territoryBoard; if(!board) return; const cells=[]; for(let gy=0;gy<N*2+1;gy++) for(let gx=0;gx<N*2+1;gx++){ if(gy%2===0&&gx%2===0) cells.push('<div class="wb-territory-dot"></div>'); else if(gy%2===0){ const r=gy/2,c=(gx-1)/2,val=h[r][c], legal=!val&&turn==='user'&&!busy&&isLegalEdge('h',r,c); cells.push('<button class="wb-territory-edge h'+(val?' claimed '+val:'')+(legal?' legal':'')+'" data-k="h" data-r="'+r+'" data-c="'+c+'" '+(!legal?'disabled':'')+'></button>'); } else if(gx%2===0){ const r=(gy-1)/2,c=gx/2,val=v[r][c], legal=!val&&turn==='user'&&!busy&&isLegalEdge('v',r,c); cells.push('<button class="wb-territory-edge v'+(val?' claimed '+val:'')+(legal?' legal':'')+'" data-k="v" data-r="'+r+'" data-c="'+c+'" '+(!legal?'disabled':'')+'></button>'); } else { const x=(gx-1)/2,y=(gy-1)/2,o=owner[y][x]; cells.push('<div class="wb-territory-cell '+(o||'')+'">'+(o==='user'?'你':o==='ta'?charLabel:'')+'</div>'); } } patchElementHTML(board, cells.join('')); }
+	    function draw(){ const charLabel=role; const scoreEl=qs('#wb-score'); if(scoreEl) scoreEl.textContent='本局：你' + userScore + '/' + charLabel + taScore; const t=qs('#wb-territory-turn'); if(t) t.textContent=(turn==='user'?'你的回合':charLabel+'的回合') + (claimedEdges().length ? '，贴着已有线' : ''); const s=qs('#wb-territory-score'); if(s) s.textContent='你 '+userScore+' / '+charLabel+' '+taScore; refreshCheatButton(box, cheatLeft, undoStack.length > 0, gamePaused||over||busy); const board=territoryBoard; if(!board) return; const cells=[]; for(let gy=0;gy<N*2+1;gy++) for(let gx=0;gx<N*2+1;gx++){ if(gy%2===0&&gx%2===0) cells.push('<div class="wb-territory-dot"></div>'); else if(gy%2===0){ const r=gy/2,c=(gx-1)/2,val=h[r][c], legal=!val&&turn==='user'&&!busy&&isLegalEdge('h',r,c); cells.push('<button class="wb-territory-edge h'+(val?' claimed '+val:'')+(legal?' legal':'')+(legal&&propWarn&&!wouldComplete(['h',r,c])&&!isSafe(['h',r,c])?' wb-prop-edge-warning':'')+'" data-k="h" data-r="'+r+'" data-c="'+c+'" '+(!legal?'disabled':'')+'></button>'); } else if(gx%2===0){ const r=(gy-1)/2,c=gx/2,val=v[r][c], legal=!val&&turn==='user'&&!busy&&isLegalEdge('v',r,c); cells.push('<button class="wb-territory-edge v'+(val?' claimed '+val:'')+(legal?' legal':'')+(legal&&propWarn&&!wouldComplete(['v',r,c])&&!isSafe(['v',r,c])?' wb-prop-edge-warning':'')+'" data-k="v" data-r="'+r+'" data-c="'+c+'" '+(!legal?'disabled':'')+'></button>'); } else { const x=(gx-1)/2,y=(gy-1)/2,o=owner[y][x]; cells.push('<div class="wb-territory-cell '+(o||'')+'">'+(o==='user'?'你':o==='ta'?charLabel:'')+'</div>'); } } patchElementHTML(board, cells.join('')); }
   }
 
   function startOldMaid(state) {
@@ -14785,6 +15523,8 @@ function showGameRecords(game, page) {
     let details = state?.details || { jokerOwners:[] };
     const log = Array.isArray(state?.log) ? state.log.slice(0, 6) : [];
     if (!userHand || !taHand) deal();
+    const openingUserJoker=state?.openingUserJoker??(userHand.includes('JOKER')&&taTurns===0&&userTurns===0);
+    let hoverTimer=null, hoverCard=null;
 	    let cheatLeft = Number.isInteger(state?.cheatLeft) ? state.cheatLeft : CHEAT_MAX, cheatAttempted = !!state?.cheatAttempted, undoStack = Array.isArray(state?.undoStack) ? state.undoStack : [];
     box.innerHTML = '<div class="wb-oldmaid"><div class="wb-oldmaid-status"><span id="wb-oldmaid-status"></span>' + cheatButtonHTML(cheatLeft) + '</div><div class="wb-oldmaid-reveal" id="wb-oldmaid-reveal"></div><div class="wb-oldmaid-zone"><div class="wb-muted">' + esc(role) + '的手牌</div><div class="wb-oldmaid-hand backs" id="wb-oldmaid-ta"></div></div><div class="wb-oldmaid-zone"><div class="wb-muted">你的手牌</div><div class="wb-oldmaid-hand" id="wb-oldmaid-user"></div></div><div class="wb-oldmaid-log" id="wb-oldmaid-log"></div></div>';
     const oldMaidTaHand = qs('#wb-oldmaid-ta', box);
@@ -14792,6 +15532,25 @@ function showGameRecords(game, page) {
       const card = event.target.closest('.wb-oldmaid-card');
       if (card && oldMaidTaHand.contains(card)) human(+card.dataset.i);
     };
+    function clearCardTell(){clearTimeout(hoverTimer);hoverTimer=null;hoverCard=null;}
+    function scheduleCardTell(event){
+      const card=event.target.closest('.wb-oldmaid-card.back');
+      if(card===hoverCard)return;
+      clearCardTell();
+      if(!card||phase!=='user_pick'||taHand[Number(card.dataset.i)]!=='JOKER'||!gamePropHas('微表情捕捉'))return;
+      hoverCard=card;
+      hoverTimer=setTimeout(()=>{
+        if(hoverCard===card&&card.isConnected&&phase==='user_pick'&&!gamePaused&&gamePropOnce('微表情捕捉','tell')){
+          card.classList.add('wb-prop-card-tell');
+          setTimeout(()=>card.classList.remove('wb-prop-card-tell'),400);
+        }
+      },350);
+    }
+    oldMaidTaHand.addEventListener('pointerover',scheduleCardTell);
+    oldMaidTaHand.addEventListener('pointerdown',scheduleCardTell);
+    oldMaidTaHand.addEventListener('pointerleave',clearCardTell);
+    oldMaidTaHand.addEventListener('pointercancel',clearCardTell);
+    oldMaidTaHand.addEventListener('pointerup',clearCardTell);
     if (!state?.turn && state?.firstMover) speakFirstMover('oldmaid', state.firstMover); draw(); save();
     qs('#wb-cheat', box).onclick = cheatUndo;
     if (turn === 'ta' && phase === 'ta_thinking') { busy = true; setTimeout(robot, 900); }
@@ -14804,14 +15563,18 @@ function showGameRecords(game, page) {
     function snapshot(){ return { userHand:userHand.slice(), taHand:taHand.slice(), turn, phase, pending:cloneCheatState(pending), log:log.slice(), userTurns, taTurns, details:cloneCheatState(details) }; }
 	    function pushUndo(){ cheatAttempted = false; undoStack = pushCheatUndo(undoStack, snapshot()); }
 	    function cheatUndo(){ if(gamePaused||over||busy||cheatLeft<=0||!undoStack.length) return; if(cheatAttempted){ toastCheatAlreadyAttempted(); return; } cheatAttempted = true; if(cheatAttemptResult('oldmaid', box, false) !== 'success'){ draw(); save(); return; } const snap=undoStack.pop(); restoreCheatSnapshot(snap, s=>{ userHand=s.userHand; taHand=s.taHand; turn=s.turn; phase=s.phase; pending=s.pending; log.length=0; (s.log||[]).forEach(x=>log.push(x)); userTurns=s.userTurns; taTurns=s.taTurns; details=s.details; }); cheatLeft--; details.cheatUsed = (details.cheatUsed || 0) + 1; draw(); save(); }
-	    function save(){ if(!over) saveProgress('oldmaid', { userHand, taHand, turn, phase, pending, log, userTurns, taTurns, details, cheatLeft, cheatAttempted, undoStack }); }
-    save = registerLegacyGameSave('oldmaid', save);
+	    function save(){ if(!over) saveProgress('oldmaid', { userHand, taHand, turn, phase, pending, log, userTurns, taTurns, openingUserJoker, details, cheatLeft, cheatAttempted, undoStack }); }
+    save = registerLegacyGameSave('oldmaid', save, clearCardTell);
     markJoker();
     function addLog(text){ log.unshift(text); if(log.length>6) log.pop(); }
     function drawCard(from, to, i){ const card = from.splice(i, 1)[0]; to.push(card); return card; }
     function human(i){ if(over||busy||turn!=='user'||phase!=='user_pick'||i<0||i>=taHand.length) return; pushUndo(); markFirstMoverUserAction(); userTurns++; const card=drawCard(taHand,userHand,i); markJoker(); pending={ actor:'user', card }; phase='user_review'; addLog('你抽到了 ' + label(card)); speak('oldmaid', card==='JOKER' ? 'joker' : 'draw'); draw(); save(); }
     function continueUser(){ if(over||phase!=='user_review') return; markFirstMoverUserAction(); const pairs=removePairs(userHand); if(pairs){ addLog('你丢掉了 ' + pairs + ' 对牌'); speak('oldmaid','pair'); } pending=null; if(done()) return; turn='ta'; phase='ta_thinking'; busy=true; draw(); save(); setTimeout(robot, 900); }
-    function robot(){ if(over||turn!=='ta'||currentGame!=='oldmaid') return; if(!userHand.length){ done(); return; } taTurns++; const card=drawCard(userHand,taHand,Math.floor(Math.random()*userHand.length)); markJoker(); pending={ actor:'ta', card }; phase='ta_review'; busy=false; addLog(role + '抽走了 ' + label(card)); speak('oldmaid', card==='JOKER' ? 'joker' : 'ta_draw'); draw(); save(); }
+    function robot(){ if(over||turn!=='ta'||currentGame!=='oldmaid') return; if(!userHand.length){ done(); return; }
+      let index=Math.floor(Math.random()*userHand.length);
+      const joker=userHand.indexOf('JOKER');
+      if(taTurns===0&&openingUserJoker&&joker>=0&&index!==joker&&gamePropHas('顺手牵羊')&&Math.random()<.15/(1-1/userHand.length))index=joker;
+      taTurns++; const card=drawCard(userHand,taHand,index); markJoker(); pending={ actor:'ta', card }; phase='ta_review'; busy=false; addLog(role + '抽走了 ' + label(card)); speak('oldmaid', card==='JOKER' ? 'joker' : 'ta_draw'); draw(); save(); }
     function continueTa(){ if(over||phase!=='ta_review') return; markFirstMoverUserAction(); const pairs=removePairs(taHand); if(pairs){ addLog(role + '丢掉了 ' + pairs + ' 对牌'); speak('oldmaid','ta_pair'); } pending=null; if(done()) return; turn='user'; phase='user_pick'; busy=false; draw(); save(); }
     function done(){ if(userHand.length && taHand.length) return false; markJoker(); over=true; const userWon = userHand.length === 0, meta={ userTurns, taTurns, details }; if(userWon){ const cur=scores().oldmaid; setScore('oldmaid', ((cur&&typeof cur==='object'?cur.user:cur)||0)+1); speak('oldmaid','user_win'); showGameOver('oldmaid','你赢了','本局：你先清空手牌','user_win', meta); } else { addTaWin('oldmaid'); speak('oldmaid','user_lose'); showGameOver('oldmaid','游戏结束','本局：你留下了鬼牌','ta_win', meta); } return true; }
     function drawCardHTML(c, extra){
@@ -14825,7 +15588,7 @@ function showGameRecords(game, page) {
     const box=qs('#wb-gamebox'), N=8, dirs=[[-1,-1],[0,-1],[1,-1],[-1,0],[1,0],[-1,1],[0,1],[1,1]];
     const role = displayCharName();
     let board=Array.isArray(state?.board)?state.board.slice():Array(64).fill('');
-    if(!state?.board){ board[27]=board[36]='ta'; board[28]=board[35]='user'; }
+    if(!state?.board){ board[27]=board[36]='ta'; board[28]=board[35]='user'; if(gamePropActive('开局优势')) board[19]='user'; }
     let turn=state?.turn || (state?.firstMover==='ta'?'ta':'user'), over=false, busy=false;
     let taMoves = state?.taMoves || 0, nextCharLineAt = state?.nextCharLineAt || nextCharLineTurn(0), seen = state?.seen || {};
     let details = state?.details || { counts:[] };
@@ -14914,7 +15677,7 @@ function showGameRecords(game, page) {
     }
     function ai(skipLine){ if(over||gamePaused||turn!=='ta') return; const moves=legal('ta'); if(!moves.length){ turn='user'; draw(); save(); return; } moves.sort((a,b)=>moveScore(b)-moveScore(a)); const spoke = !skipLine && isCorner(moves[0]); if(spoke) speak('reversi','corner'); place('ta', moves[0], skipLine || spoke); }
     function done(){ over=true; const u=board.filter(x=>x==='user').length,t=board.filter(x=>x==='ta').length, rounds=Math.max(0,u+t-4); const res=u>t?'user_win':(t>u?'ta_win':'draw'); if(!seen.endLine) speak('reversi', res==='ta_win' ? 'user_lose' : res); if(res==='user_win'){ const cur=scores().reversi; setScore('reversi',((cur&&typeof cur==='object'?cur.user:cur)||0)+1); } else if(res==='ta_win') addTaWin('reversi'); showGameOver('reversi',res==='user_win'?'你赢了':(res==='draw'?'平局':'游戏结束'),'你'+u+'格 / '+role+t+'格，回合数：'+rounds,res,{userScore:u,taScore:t,comeback:!!seen.comeback,details}); return true; }
-	    function draw(){ const u=board.filter(x=>x==='user').length,t=board.filter(x=>x==='ta').length; qs('#wb-score').textContent='本局：你'+u+' / '+role+t; const info=qs('#wb-reversi-text', box); if(info) info.textContent=(turn==='user'?'你的回合':role+'思考中')+' · 你'+u+' / '+role+t; refreshCheatButton(box, cheatLeft, undoStack.length > 0, gamePaused||over||busy); const leg=new Set(legal('user')); patchElementHTML(reversiBoard, board.map((v,i)=>'<button class="wb-reversi-cell '+v+(leg.has(i)&&turn==='user'?' legal':'')+'" data-i="'+i+'">'+(v?'<span></span>':'')+'</button>').join('')); }
+	    function draw(){ const u=board.filter(x=>x==='user').length,t=board.filter(x=>x==='ta').length; qs('#wb-score').textContent='本局：你'+u+' / '+role+t; const info=qs('#wb-reversi-text', box); if(info) info.textContent=(turn==='user'?'你的回合':role+'思考中')+' · 你'+u+' / '+role+t; refreshCheatButton(box, cheatLeft, undoStack.length > 0, gamePaused||over||busy); const leg=new Set(legal('user')); patchElementHTML(reversiBoard, board.map((v,i)=>'<button class="wb-reversi-cell '+v+(leg.has(i)&&turn==='user'?' legal':'')+(leg.has(i)&&turn==='user'&&[0,7,56,63].includes(i)&&gamePropHas('角落预警')?' wb-prop-corner':'')+'" data-i="'+i+'">'+(v?'<span></span>':'')+'</button>').join('')); }
   }
 
   function startBombNumber(state) {
@@ -14932,12 +15695,23 @@ function showGameRecords(game, page) {
     function choices(){ return Array.from({length:100},(_,i)=>i+1).filter(n=>n>=low&&n<=high); }
     function rangeEvent(){ const len=choices().length; if(len===1) return 'doomed'; if(len>=80) return 'range_100_80'; if(len>=60) return 'range_80_60'; if(len>=40) return 'range_60_40'; if(len>=20) return 'range_40_20'; return 'range_20_0'; }
     qs('#wb-cheat', box).onclick = cheatUndo;
-    function snapshot(){ return { low, high, turn, log:log.slice(), luckyShrink, userDoomed, charDoomed, turnCount, details:cloneCheatState(details) }; }
+    function snapshot(){ return { bomb, low, high, turn, log:log.slice(), luckyShrink, userDoomed, charDoomed, turnCount, details:cloneCheatState(details) }; }
 	    function pushUndo(){ cheatAttempted = false; undoStack = pushCheatUndo(undoStack, snapshot()); }
-	    function cheatUndo(){ if(gamePaused||over||busy||cheatLeft<=0||!undoStack.length) return; if(cheatAttempted){ toastCheatAlreadyAttempted(); return; } cheatAttempted = true; if(cheatAttemptResult('bombnumber', box, false) !== 'success'){ draw(); save(); return; } const snap=undoStack.pop(); restoreCheatSnapshot(snap, s=>{ low=s.low; high=s.high; turn=s.turn; log=s.log; luckyShrink=s.luckyShrink; userDoomed=s.userDoomed; charDoomed=s.charDoomed; turnCount=s.turnCount; details=s.details; }); chosen=null; exploding=0; cheatLeft--; details.cheatUsed = (details.cheatUsed || 0) + 1; draw(); save(); }
+	    function cheatUndo(){ if(gamePaused||over||busy||cheatLeft<=0||!undoStack.length) return; if(cheatAttempted){ toastCheatAlreadyAttempted(); return; } cheatAttempted = true; if(cheatAttemptResult('bombnumber', box, false) !== 'success'){ draw(); save(); return; } const snap=undoStack.pop(); restoreCheatSnapshot(snap, s=>{ bomb=s.bomb??bomb; low=s.low; high=s.high; turn=s.turn; log=s.log; luckyShrink=s.luckyShrink; userDoomed=s.userDoomed; charDoomed=s.charDoomed; turnCount=s.turnCount; details=s.details; }); chosen=null; exploding=0; cheatLeft--; details.cheatUsed = (details.cheatUsed || 0) + 1; draw(); save(); }
 	    function save(){ if(!over) saveProgress('bombnumber',{bomb,low,high,turn,log,luckyShrink,userDoomed,charDoomed,turnCount,details,cheatLeft,cheatAttempted,undoStack}); }
     save = registerLegacyGameSave('bombnumber', save);
-    function pick(side,n){ if(over||busy||n<low||n>high) return; if(side==='user'){ pushUndo(); markFirstMoverUserAction(); } const before=choices().length; busy=true; turnCount++; chosen={side,n}; log.unshift((side==='user'?'你':role)+'选择了 '+n); draw(); setTimeout(()=>resolvePick(side,n,before),680); }
+    function pick(side,n){ if(over||busy||n<low||n>high) return; if(side==='user'){
+      pushUndo(); markFirstMoverUserAction();
+      const guesses=Number(details.userGuesses ?? log.filter(line=>line.startsWith('你选择了 ')).length);
+      if(gamePropHas('幸运开局')&&guesses<3&&n===bomb){
+        bomb=shiftedBomb(bomb,low,high);
+        if(bomb===n){
+          bomb=n<100?n+1:n-1;
+          low=Math.min(low,bomb); high=Math.max(high,bomb);
+        }
+      }
+      details.userGuesses=guesses+1;
+    } const before=choices().length; busy=true; turnCount++; chosen={side,n}; log.unshift((side==='user'?'你':role)+'选择了 '+n); draw(); setTimeout(()=>resolvePick(side,n,before),680); }
     function resolvePick(side,n,before){
       if(over) return;
       if(n===bomb){
@@ -14969,12 +15743,14 @@ function showGameRecords(game, page) {
   function startConnect4D(state) {
     const box=qs('#wb-gamebox'), S=7, dirs=[[1,0],[0,1],[1,1],[1,-1]];
     const role = displayCharName();
+    const propLeak=gamePropActive('防漏看预警'), propCenter=gamePropActive('开局占柱');
     let grid=Array.isArray(state?.grid)?state.grid.slice():Array(S*S).fill(''), turn=state?.turn||(state?.firstMover==='ta'?'ta':'user'), over=false, dropping=null, aimCol=-1, aimX=0, aimPaint=0;
     let taMoves = state?.taMoves || 0, nextCharLineAt = state?.nextCharLineAt || nextCharLineTurn(0);
     let details = state?.details || { rounds:0, userBlocks:{2:0,3:0,4:0}, charBlocks:{2:0,3:0,4:0} };
 	    let cheatLeft = Number.isInteger(state?.cheatLeft) ? state.cheatLeft : CHEAT_MAX, cheatAttempted = !!state?.cheatAttempted, undoStack = Array.isArray(state?.undoStack) ? state.undoStack : [];
     box.innerHTML='<div class="wb-c4d-panel"><div class="wb-c4d-info" id="wb-c4d-info"><span id="wb-c4d-text"></span>' + cheatButtonHTML(cheatLeft) + '</div><div class="wb-c4d-mask"><div class="wb-c4d-stage" id="wb-c4d-stage"><div class="wb-c4d-drop-line"></div><div class="wb-c4d" id="wb-c4d-board"></div></div></div></div>';
     const c4Board = qs('#wb-c4d-board', box), c4Stage = qs('#wb-c4d-stage', box), c4View = getHostWindow();
+    if(!state?.grid&&propCenter) grid[id(3,6)]='user';
     c4Board.onpointerdown=e=>{ if(turn!=='user'||gamePaused||dropping) return; const a=eventAim(e); aimCol=a.col; aimX=a.pct; c4Board.setPointerCapture?.(e.pointerId); draw(); e.preventDefault(); };
     c4Board.onpointermove=e=>{ if(turn!=='user'||gamePaused||dropping||aimCol<0) return; const a=eventAim(e); aimCol=a.col; aimX=a.pct; scheduleAimPaint(); e.preventDefault(); };
     c4Board.onpointerup=e=>{ if(turn!=='user'||dropping) return; cancelAimPaint(); const a=aimCol>=0?{ col:aimCol, pct:aimX }:eventAim(e); aimCol=-1; c4Board.releasePointerCapture?.(e.pointerId); draw(); place('user',a.col,a.pct); e.preventDefault(); };
@@ -14996,6 +15772,20 @@ function showGameRecords(game, page) {
     function winner(side){ for(let y=0;y<S;y++) for(let x=0;x<S;x++) if(grid[id(x,y)]===side){ for(const d of dirs){ let ok=true; for(let k=1;k<4;k++){ const nx=x+d[0]*k,ny=y+d[1]*k; if(!inside(nx,ny)||grid[id(nx,ny)]!==side){ ok=false; break; } } if(ok) return true; } } return false; }
     function place(side,x,aimPct,skipLine){ const y=landingRow(x); if(y<0||over||gamePaused||dropping) return; if(side==='user'){ pushUndo(); markFirstMoverUserAction(); } const br=blockRank(grid,S,id(x,y),side==='user'?'ta':'user',4); if(br>=2){ const bucket=side==='user'?details.userBlocks:details.charBlocks; bucket[br]=(bucket[br]||0)+1; } aimCol=-1; dropping={x,y,side,t:0,aimX:aimPct}; const charNext = side === 'ta' ? shouldCharNext() : false; animateDrop(()=>{ grid[id(x,y)]=side; dropping=null; const rounds=grid.filter(Boolean).length; details.rounds=rounds; if(winner(side)){ over=true; const res=side==='user'?'user_win':'ta_win'; if(res==='user_win'){ const cur=scores().connect4d; setScore('connect4d',((cur&&typeof cur==='object'?cur.user:cur)||0)+1); speak('connect4d','user_win'); } else { addTaWin('connect4d'); speak('connect4d','user_lose'); } showGameOver('connect4d',res==='user_win'?'你赢了':'游戏结束','本局：'+(res==='user_win'?'你连成四子':role+'连成四子')+'，回合数：'+rounds,res,{details}); return; } if(!legal().length){ over=true; speak('connect4d','draw'); showGameOver('connect4d','平局','棋盘填满，回合数：'+rounds,'draw',{details}); return; } if(side==='ta' && charNext && !skipLine) speak('connect4d','char_next'); turn=side==='user'?'ta':'user'; draw(); save(); if(turn==='ta') setTimeout(ai,700); }); }
     function animateDrop(done){ let n=0; const step=()=>{ n++; if(dropping) dropping.t=n/16; draw(); if(n<16) setTimeout(step,24); else done(); }; step(); }
+    function warnedColumns(){
+      if (!propLeak || turn!=='user') return [];
+      return legal().filter(x=>{
+        const y=landingRow(x);
+        return [[0,1],[1,1],[1,-1]].some(([dx,dy])=>{
+          let run=0;
+          for(const side of [-1,1]){
+            let cx=x+dx*side, cy=y+dy*side;
+            while(inside(cx,cy)&&grid[id(cx,cy)]==='ta'){run++;cx+=dx*side;cy+=dy*side;}
+          }
+          return run>=3;
+        });
+      });
+    }
     function supportedEmpty(x,y){ return inside(x,y) && !grid[id(x,y)] && landingRow(x) === y; }
     function lineScore(side,x,y){
       let best=0;
@@ -15071,7 +15861,7 @@ function showGameRecords(game, page) {
       const html=[];
       for(let y=0;y<S;y++) for(let x=0;x<S;x++){
         const v=grid[id(x,y)], full=landingRow(x)<0, active=(dropping&&dropping.x===x)||aimCol===x;
-        html.push('<button class="wb-c4d-cell '+(v||'')+(full?' full':'')+(active?' aim':'')+'" data-x="'+x+'" '+(turn!=='user'||full||dropping?'disabled':'')+'>'+(v?'<span class="wb-c4d-disc '+v+'"></span>':'')+'</button>');
+        html.push('<button class="wb-c4d-cell '+(v||'')+(full?' full':'')+(active?' aim':'')+(y===0&&warnedColumns().includes(x)?' wb-prop-column-warning':'')+'" data-x="'+x+'" '+(turn!=='user'||full||dropping?'disabled':'')+'>'+(v?'<span class="wb-c4d-disc '+v+'"></span>':'')+'</button>');
       }
       const board=c4Board;
       patchElementHTML(board, html.join(''));
@@ -15122,6 +15912,7 @@ function showGameRecords(game, page) {
     const initialRed = points.filter(p => p.row >= 13).map(p => p.i);
     const initialBlue = points.filter(p => p.row <= 3).map(p => p.i);
     let red = Array.isArray(state?.red) && state.red.length === 10 ? state.red.slice() : initialRed.slice();
+    const propFirst=gamePropHas('先发制人'), propFinish=gamePropHas('收尾加速');
     let blue = Array.isArray(state?.blue) && state.blue.length === 10 ? state.blue.slice() : initialBlue.slice();
     let turn = state?.turn || (state?.firstMover === 'ta' ? 'blue' : 'red'), selected = -1, moveMap = new Map(), over = false, busy = false, moving = null;
     let masterActive = !!state?.masterActive, masterPath = Array.isArray(state?.masterPath) ? state.masterPath.slice() : [];
@@ -15142,7 +15933,13 @@ function showGameRecords(game, page) {
     qs('#wb-cheat', box).onclick = cheatUndo;
     const endBtn = qs('#wb-draughts-end', box);
     if(endBtn) endBtn.onclick = finishMasterTurn;
-    if (!state?.turn && state?.firstMover) speakFirstMover('draughts', state.firstMover);
+    const targetDist = { red:distanceMap(topHome), blue:distanceMap(bottomHome) };
+    if (!state?.turn && state?.firstMover) speakFirstMover('draughts', state.firstMover); if(!state?.red&&propFirst){
+      const candidate=red.map((from,index)=>({from,index})).flatMap(({from,index})=>
+        neighbors[from].filter(to=>!occMap().has(to)&&distToTarget('red',to)<distToTarget('red',from)).map(to=>({from,to,index})))
+        .sort((a,b)=>distToTarget('red',a.from)-distToTarget('red',b.from)||distToTarget('red',a.to)-distToTarget('red',b.to))[0];
+      if(candidate)red[candidate.index]=candidate.to;
+    }
     if (masterMode && selected >= 0) moveMap = immediateMoveMap(red[selected], masterActive);
     draw(); save();
     if (turn === 'blue') setTimeout(ai, 650);
@@ -15166,7 +15963,7 @@ function showGameRecords(game, page) {
       }
       return dist;
     }
-    const targetDist = { red:distanceMap(topHome), blue:distanceMap(bottomHome) };
+
     function distToTarget(side, pos){ return targetDist[side].get(pos) ?? 99; }
     function pieceAt(pos){ return occMap().get(pos) || null; }
     function landingFrom(a, b){
@@ -15344,7 +16141,20 @@ function showGameRecords(game, page) {
       draw();
       save();
       if(checkWin(side)) return;
-      if(side === 'red') masterUndoOpen = false;
+      if(side==='red'){
+        masterUndoOpen=false;
+        if(propFinish&&red.filter(pos=>!isTarget('red',pos)).length<=2){
+          red.forEach((from,index)=>{
+            if(isTarget('red',from))return;
+            const occupied=occMap();
+            const target=neighbors[from].filter(to=>!occupied.has(to)&&distToTarget('red',to)<distToTarget('red',from))
+              .sort((a,b)=>distToTarget('red',a)-distToTarget('red',b))[0];
+            if(target!=null)red[index]=target;
+          });
+          details.userHomeCount=homeCount('red');
+          if(checkWin('red'))return;
+        }
+      }
       turn = side === 'red' ? 'blue' : 'red';
       draw();
       save();
@@ -15523,7 +16333,7 @@ function showGameRecords(game, page) {
     const box = qs('#wb-gamebox');
     const icons = Array.from({ length: 8 }, (_, i) => 'memory-' + (i + 1));
     let cards = Array.isArray(state?.cards) && state.cards.length === 16 && /^memory-\d+$/.test(String(state.cards[0]?.v || '')) ? state.cards : shuffleArray(icons.concat(icons).map((v,i)=>({ v, id:i, open:false, done:false })));
-    let open = Array.isArray(state?.open) ? state.open : [], moves = state?.moves || 0, matched = state?.matched || 0, combo = state?.combo || 0, busy = false, over = false, seen = state?.seen || {};
+    let open = Array.isArray(state?.open) ? state.open : [], moves = state?.moves || 0, matched = state?.matched || 0, combo = state?.combo || 0, busy = false, over = false, seen = state?.seen || {}, missStreak = state?.missStreak || 0;
     let details = state?.details || { flipCounts:{}, firstTryPairs:0, threePlusTryPairs:0, maxFlipsForOneCard:0 };
     if (open.length >= 2) {
       cards.forEach(card => { if (!card.done) card.open = false; });
@@ -15535,19 +16345,37 @@ function showGameRecords(game, page) {
       const card = event.target.closest('.wb-memory-card');
       if (card && memoryBoard.contains(card)) flip(+card.dataset.i);
     };
-    draw(); save();
     function score(){ return Math.max(0, 1200 - moves * 25 + matched * 80); }
     function save(){
       if (!over) saveProgress('memory', {
         cards:busy ? cards.map(card => card.done ? card : Object.assign({}, card, { open:false })) : cards,
-        open:busy ? [] : open, moves, matched, combo, seen, details
+        open:busy ? [] : open, moves, matched, combo, seen, missStreak, details
       });
     }
     save = registerLegacyGameSave('memory', save);
+    let glowing = -1;
+    if (gamePropHas('开局偷瞄') && !state?.cards) {
+      busy = true;
+      cards.forEach(card => { card.open = true; });
+      draw();
+      setTimeout(() => {
+        if (!save.isActive()) return;
+        cards.forEach(card => { card.open = false; });
+        busy = false;
+        draw(); save();
+      }, 1500);
+    }
+    draw(); save();
     function memoryCardFace(c){ return '<img class="wb-memory-img" src="' + esc(GAME_ICON_BASE + c.v + '.jpg') + '" alt="">'; }
-    function memoryCardHTML(c,i){ return '<button class="wb-memory-card' + (c.open?' open':'') + (c.done?' done':'') + '" data-i="'+i+'"><span class="wb-memory-inner"><span class="wb-memory-face wb-memory-back"></span><span class="wb-memory-face wb-memory-front">' + memoryCardFace(c) + '</span></span></button>'; }
+    function memoryCardHTML(c,i){ return '<button class="wb-memory-card'+(i===glowing?' prop-glow':'') + (c.open?' open':'') + (c.done?' done':'') + '" data-i="'+i+'"><span class="wb-memory-inner"><span class="wb-memory-face wb-memory-back"></span><span class="wb-memory-face wb-memory-front">' + memoryCardFace(c) + '</span></span></button>'; }
     function draw(){ if (!memoryBoard) return; qs('#wb-memory-moves').textContent = '步数：' + moves; qs('#wb-memory-pairs').textContent = '配对：' + matched + '/8'; setScore('memory', score()); patchElementHTML(memoryBoard, cards.map(memoryCardHTML).join('')); }
-    function flip(i){ if(gamePaused||busy||over||cards[i].done||cards[i].open||open.length>=2) return; if(moves===0&&open.length===0) speak('memory','first_flip'); details.flipCounts[i] = (details.flipCounts[i] || 0) + 1; details.maxFlipsForOneCard = Math.max(details.maxFlipsForOneCard || 0, details.flipCounts[i]); cards[i].open = true; open.push(i); draw(); if(open.length===2){ moves++; const a=cards[open[0]], b=cards[open[1]]; if(a.v===b.v){ const pairFlips = Math.max(details.flipCounts[open[0]] || 0, details.flipCounts[open[1]] || 0); if(pairFlips <= 1) details.firstTryPairs++; if(pairFlips >= 3) details.threePlusTryPairs++; a.done=b.done=true; matched++; combo++; open=[]; speak('memory', combo>=2?'combo':'match'); if(matched===4) speak('memory','half'); if(matched===7&&!seen.gameover){ seen.gameover=1; speak('memory','gameover'); } if(matched===8){ over=true; setScore('memory', score()); saveMemoryBestMoves(moves); if(!seen.gameover) speak('memory','gameover'); showGameOver('memory','配对完成','本局分数：'+score()+'分', null, { details }); return; } draw(); save(); } else { combo=0; speak('memory','miss'); busy=true; setTimeout(()=>{ if (!save.isActive()) return; cards[open[0]].open=false; cards[open[1]].open=false; open=[]; busy=false; draw(); save(); }, 650); } } else save(); }
+    function flip(i){ if(gamePaused||busy||over||cards[i].done||cards[i].open||open.length>=2) return; if(moves===0&&open.length===0) speak('memory','first_flip'); details.flipCounts[i] = (details.flipCounts[i] || 0) + 1; details.maxFlipsForOneCard = Math.max(details.maxFlipsForOneCard || 0, details.flipCounts[i]); cards[i].open = true; open.push(i);
+      if (open.length===1 && missStreak>=2 && gamePropHas('直觉微光')) {
+        missStreak=0;
+        glowing=cards.findIndex((card,j)=>j!==i&&!card.done&&card.v===cards[i].v);
+        setTimeout(()=>{ if(save.isActive()){glowing=-1; draw();} },500);
+      }
+      draw(); if(open.length===2){ moves++; const a=cards[open[0]], b=cards[open[1]]; if(a.v===b.v){ const pairFlips = Math.max(details.flipCounts[open[0]] || 0, details.flipCounts[open[1]] || 0); if(pairFlips <= 1) details.firstTryPairs++; if(pairFlips >= 3) details.threePlusTryPairs++; a.done=b.done=true; glowing=-1; missStreak=0; matched++; combo++; open=[]; speak('memory', combo>=2?'combo':'match'); if(matched===4) speak('memory','half'); if(matched===7&&!seen.gameover){ seen.gameover=1; speak('memory','gameover'); } if(matched===8){ over=true; setScore('memory', score()); saveMemoryBestMoves(moves); if(!seen.gameover) speak('memory','gameover'); showGameOver('memory','配对完成','本局分数：'+score()+'分', null, { details }); return; } draw(); save(); } else { combo=0; missStreak++; speak('memory','miss'); busy=true; setTimeout(()=>{ if (!save.isActive()) return; cards[open[0]].open=false; cards[open[1]].open=false; open=[]; busy=false; draw(); save(); }, 650); } } else save(); }
   }
 
   function startPlank(state) {
@@ -15556,13 +16384,17 @@ function showGameRecords(game, page) {
     const c = qs('#wb-plank'), shell = qs('.wb-plank-shell', box), ctx = c.getContext('2d', { alpha:false, desynchronized:true }) || c.getContext('2d');
     preventLongPressSelection(shell);
     let score = state?.score || 0, bridge = state?.bridge || 0, charging = false, over = false, seen = state?.seen || {}, perfectStreak = state?.perfectStreak || 0, bestPerfectStreak = state?.bestPerfectStreak || state?.perfectStreak || 0;
-    let phase = 'ready', angle = 0, walk = 0, drop = 0, scroll = 0, failMode = '';
+    let phase = 'ready', angle = 0, walk = 0, drop = 0, scroll = 0, failMode = '', foundationLeft = gamePropHas('开局地基') && !state?.score ? 3 : 0;
     let leftW = 76, gap = state?.gap || rand(80, 190), rightW = state?.rightW || rand(55, 95);
     let nextGap = state?.nextGap || rand(80, 190), nextW = state?.nextW || rand(55, 95);
     let plankSkyCache = null;
     let details = state?.details || { perfects:0, nearMisses:0 };
     const groundY = 268, leftX = 55;
     const heroStand = loadPlankHero(PLANK_STAND_URL), heroWalk = loadPlankHero(PLANK_WALK_URL);
+    while (foundationLeft > 0) {
+      bridge=gap+rightW/2;
+      nextPillar();
+    }
     setScore('plank', score); draw(); save();
     function rand(a,b){ return Math.floor(a + Math.random() * (b - a)); }
     function loadPlankHero(src){
@@ -15581,7 +16413,7 @@ function showGameRecords(game, page) {
     });
     function startCharge(){ if(gamePaused||over||charging||phase!=='ready') return; charging=true; bridge=0; schedulePlankLoop(); }
     function endCharge(){ if(!charging||gamePaused||over) return; charging=false; if(!seen.gameover && (bridge < gap || bridge > gap + rightW)){ seen.gameover=1; speak('plank','gameover'); } phase='falling'; angle=0; }
-    function nextPillar(){ score++; setScore('plank', score); if(score===10) speak('plank','score_10'); if(score===20) speak('plank','score_20'); if(score===30) speak('plank','score_30'); if(score===40) speak('plank','score_40'); if(score>=50&&score%10===0) speak('plank','score_50_plus'); if(Math.abs(bridge-gap-rightW/2)<10){ details.perfects++; perfectStreak++; bestPerfectStreak=Math.max(bestPerfectStreak, perfectStreak); speak('plank','perfect'); if(perfectStreak>=3 && !seen.perfectStreak){ seen.perfectStreak=1; speak('plank','perfect_streak'); } } else perfectStreak=0; gap=nextGap; rightW=nextW; nextGap=rand(80,190); nextW=rand(55,95); bridge=0; angle=0; walk=0; drop=0; scroll=0; phase='ready'; save(); }
+    function nextPillar(){ if(foundationLeft>0){bridge=gap+rightW/2;foundationLeft--;} score++; setScore('plank', score); if(score===10) speak('plank','score_10'); if(score===20) speak('plank','score_20'); if(score===30) speak('plank','score_30'); if(score===40) speak('plank','score_40'); if(score>=50&&score%10===0) speak('plank','score_50_plus'); if(Math.abs(bridge-gap-rightW/2)<10*(gamePropHas('宽容判定')?1.15:1)){ details.perfects++; perfectStreak++; bestPerfectStreak=Math.max(bestPerfectStreak, perfectStreak); speak('plank','perfect'); if(perfectStreak>=3 && !seen.perfectStreak){ seen.perfectStreak=1; speak('plank','perfect_streak'); } } else perfectStreak=0; gap=nextGap; rightW=nextW; nextGap=rand(80,190); nextW=rand(55,95); bridge=0; angle=0; walk=0; drop=0; scroll=0; phase='ready'; save(); }
     function fail(){ const miss = failMode === 'short' ? gap - bridge : (failMode === 'long' ? bridge - (gap + rightW) : 0); if(miss > 0 && miss <= 10) details.nearMisses++; over=true; clearTimeout(jumpTimer); jumpTimer=null; if(!seen.gameover) speak('plank','gameover'); showGameOver('plank','游戏结束','本局分数：'+score+'分', null, { perfectStreak: bestPerfectStreak, nearMiss: miss > 0 && miss <= 10, farMiss: miss >= 58, details }); }
     function loop(){
       if(gamePaused||over) return;
@@ -15953,10 +16785,30 @@ function showGameRecords(game, page) {
       return tiles;
     };
     let tiles = Array.isArray(state?.tiles) && state.tiles.length ? state.tiles.map(t => Object.assign({}, t)) : makeTiles();
+
     let tray = Array.isArray(state?.tray) ? state.tray.slice(0, 8) : [];
     let hold = Array.isArray(state?.hold) ? state.hold.slice(0, 3) : [];
     let shuffles = state?.shuffles || 0, moveouts = state?.moveouts || 0, moveMode = false, over = false, seen = state?.seen || {};
+    const propTrayMax=gamePropActive('额外卡槽')?8:7;
     let details = state?.details || { matches:0, shuffles, moveouts, badLuck:false, fullTraySurvived:false, endlessLayers:1 };
+    if (gamePropHas('开局三消') && !state?.tiles) {
+      // Use an exposed triple. If this shuffle has none, swap icons with
+      // covered cards so the visible triple exists without changing the pool.
+      const exposed=tiles.filter(tile=>!tiles.some(other=>other.layer>tile.layer&&Math.abs(other.x-tile.x)<1&&Math.abs(other.y-tile.y)<1));
+      const groups=new Map();
+      exposed.forEach(tile=>{ if(!groups.has(tile.icon)) groups.set(tile.icon,[]); groups.get(tile.icon).push(tile); });
+      let triple=Array.from(groups.values()).find(group=>group.length>=3)?.slice(0,3);
+      if(!triple&&exposed.length>=3){
+        triple=exposed.slice(0,3);
+        const icon=triple[0].icon;
+        for(const tile of triple.slice(1)){
+          if(tile.icon===icon) continue;
+          const donor=tiles.find(other=>!triple.includes(other)&&other.icon===icon);
+          [tile.icon,donor.icon]=[donor.icon,tile.icon];
+        }
+      }
+      if(triple){triple.forEach(tile=>tile.gone=true);details.matches++;}
+    }
     let consecutiveShuffles = state?.consecutiveShuffles || 0;
     let lastBlockedIds = new Set();
     let cachedRenderMetrics = null, cachedBoardMetrics = null, boardMetricsMeasured = false, boardMetricsWarmPending = false;
@@ -16154,7 +17006,7 @@ function showGameRecords(game, page) {
       const beforeMatches = details.matches || 0;
       const matched = resolveTriples();
       let specialSpoken = false;
-      if(tray.length > 7 && !matched){ fail(); return; }
+      if(tray.length > propTrayMax && !matched){ fail(); return; }
       if(tray.length === 7) details.fullTraySurvived = true;
       if(leftCount() === 0 && tray.length === 0 && hold.length === 0){ finish(); return; }
       if(tray.length >= 6 && !seen.danger){ seen.danger=1; speak('uyangle','danger'); specialSpoken = true; }
@@ -16198,7 +17050,7 @@ function showGameRecords(game, page) {
       const board = uyangleBoard, alive = activeTiles();
       const cleared = Math.max(0, tiles.length - alive.length), progress = tiles.length ? Math.round(cleared / tiles.length * 100) : 0;
       qs('#wb-uyangle-left', box).textContent = endless ? '无尽模式' : ('剩余：' + alive.length);
-      qs('#wb-uyangle-status', box).textContent = moveMode ? '选择要移出的槽牌' : ('槽位：' + tray.length + '/7');
+      qs('#wb-uyangle-status', box).textContent = moveMode ? '选择要移出的槽牌' : ('槽位：' + tray.length + '/' + propTrayMax);
       const progressWrap = qs('.wb-uyangle-progress', box);
       if(progressWrap) progressWrap.classList.toggle('wb-endless-counter', endless);
       qs('#wb-uyangle-progress-fill', box).style.width = endless ? '0%' : (progress + '%');
@@ -16226,7 +17078,9 @@ function showGameRecords(game, page) {
         });
       }
       patchElementHTML(uyangleHold, slotsHTML(hold, false, 3));
-      patchElementHTML(uyangleTray, slotsHTML(tray, moveMode, 7));
+      patchElementHTML(uyangleTray, slotsHTML(tray, moveMode, propTrayMax));
+      uyangleTray.style.gridTemplateColumns='repeat('+propTrayMax+',minmax(0,1fr))';
+      uyangleTray.lastElementChild?.classList.toggle('wb-prop-overflow',propTrayMax===8 && tray.length<8);
       const moveBtn = qs('#wb-uyangle-moveout', box);
       moveBtn.disabled = moveouts >= 3 || !tray.length;
       moveBtn.classList.toggle('primary', moveMode);
@@ -16289,7 +17143,7 @@ function showGameRecords(game, page) {
     const starPath = 'M50 8 L61 35 L90 36 L67 54 L75 84 L50 67 L25 84 L33 54 L10 36 L39 35 Z';
     let nextId = Number(state?.nextId || 1);
     let level = Math.max(1, Number(state?.level || 1));
-    let score = Math.max(0, Number(state?.score || 0));
+    let score = Math.max(0, Number(state?.score || 0)) + (gamePropHas('保底分数')&&!state?.board?100:0);
     let movesLeft = limitedMoves ? (Number.isFinite(Number(state?.movesLeft)) ? Math.max(0, Number(state.movesLeft)) : moveLimit(level)) : null;
     let shuffleLeft = Math.max(0, Math.min(3, Number(state?.shuffleLeft == null ? 3 : state.shuffleLeft)));
     let singleLeft = Math.max(0, Math.min(3, Number(state?.singleLeft == null ? 3 : state.singleLeft)));
@@ -16597,7 +17451,16 @@ function showGameRecords(game, page) {
     async function finishLevel(reason){
       if(over || busy) return;
       busy = true;
-      const left = remainingCount(), noMoves = !hasMoves(board), bonus = remainingBonus(left), moveBonus = unusedMoveBonus(noMoves), target = levelTarget(level), pass = score + bonus + moveBonus >= target;
+      let left = remainingCount();
+      if (left===1 && gamePropHas('单星清理')) {
+        const row=board.findIndex(line=>line.some(Boolean));
+        const col=board[row].findIndex(Boolean);
+        board[row][col]=null;
+        details.removedTotal++;
+        left=0;
+        renderBoard();
+      }
+      const noMoves = !hasMoves(board), bonus = remainingBonus(left), moveBonus = unusedMoveBonus(noMoves), target = levelTarget(level), pass = score + bonus + moveBonus >= target;
       if(!pass && reviveLeft > 0){
         showPopStarRevive(() => {
           if(limitedMoves) movesLeft = Math.max(movesLeft, 5);
@@ -16652,6 +17515,7 @@ function showGameRecords(game, page) {
       if(pass){
         speak('popstar','level_clear');
         level++;
+        if(gamePropHas('保底分数')) score+=100;
         movesLeft = limitedMoves ? moveLimit(level) : null;
         targetMetThisLevel = false;
         board = makeBoard();
@@ -16713,6 +17577,12 @@ function showGameRecords(game, page) {
     let cells = Array.isArray(state?.cells) && state.cells.length === TOTAL ? hydrateCells(state.cells) : makeCells();
     let mode = state?.mode === 'flag' ? 'flag' : 'open';
     let started = !!state?.started;
+    const freeFlags=gamePropHas('免费排雷')?2:0;
+    let openingMines=Array.isArray(state?.openingMines)?state.openingMines.slice():[];
+    if(freeFlags&&!started&&!openingMines.length){
+      openingMines=shuffleArray(Array.from({length:TOTAL},(_,i)=>i)).slice(0,freeFlags);
+      openingMines.forEach(index=>{cells[index].mine=true;cells[index].mark=1;});
+    }
     let over = false;
     let clickCount = Number(state?.clickCount || 0);
     let lastDecisionAt = Number(state?.lastDecisionAt || Date.now());
@@ -16738,7 +17608,7 @@ function showGameRecords(game, page) {
     };
     draw(); save();
 
-    function save(){ if(!over) saveProgress('minesweeper', Object.assign({ cells, mode, started, clickCount, lastDecisionAt, seen, details }, choiceSavePatch('minesweeper', choice))); }
+    function save(){ if(!over) saveProgress('minesweeper', Object.assign({ cells, mode, started, openingMines, clickCount, lastDecisionAt, seen, details }, choiceSavePatch('minesweeper', choice))); }
     save = registerLegacyGameSave('minesweeper', save);
     function countFlags(){ return cells.filter(c => c.mark === 1).length; }
     function openedSafe(){ return cells.filter(c => c.open && !c.mine).length; }
@@ -16750,9 +17620,11 @@ function showGameRecords(game, page) {
       lastDecisionAt = now;
     }
     function placeMines(first) {
-      const banned = new Set([first].concat(neighbors(first)));
+      openingMines=openingMines.filter(i=>i!==first);
+      const banned = new Set([first,...neighbors(first),...openingMines]);
       const pool = Array.from({ length:TOTAL }, (_, i) => i).filter(i => !banned.has(i));
-      shuffleArray(pool).slice(0, MINES).forEach(i => cells[i].mine = true);
+      cells.forEach(cell=>{cell.mine=false;});
+      openingMines.concat(shuffleArray(pool).slice(0,MINES-openingMines.length)).forEach(i=>{cells[i].mine=true;});
       cells.forEach((c, i) => { c.n = c.mine ? 0 : neighbors(i).filter(n => cells[n].mine).length; });
       started = true;
     }
@@ -16816,11 +17688,19 @@ function showGameRecords(game, page) {
       if(c.open) { chord(i); return; }
       clickCount++;
       if(!started) placeMines(i);
-      if(c.mine){ c.boom = true; finish(false, i); return; }
+      if(c.mine){ hitMine(i); return; }
       const changed = revealFrom(i);
       maybeProgressLines(changed);
       checkWin();
       if(!over){ draw(); save(); }
+    }
+    function hitMine(index){
+      const cell=cells[index];
+      if(gamePropOnce('防雷靴','rescue')){
+        cell.mark=1; draw(); save();
+      } else {
+        cell.boom=true; finish(false,index);
+      }
     }
     function cycleMark(i) {
       if(gamePaused || over) return;
@@ -16844,8 +17724,7 @@ function showGameRecords(game, page) {
       if(!targets.length) return;
       if(targets.some(n => cells[n].mine)) {
         const mine = targets.find(n => cells[n].mine);
-        cells[mine].boom = true;
-        finish(false, mine);
+        hitMine(mine);
         return;
       }
       let changed = [];
@@ -17260,8 +18139,8 @@ function showGameRecords(game, page) {
     let boxQueue = Array.isArray(made.boxQueue) ? made.boxQueue.slice() : [];
     let boxes = Array.isArray(made.boxes) ? made.boxes.map(b => Object.assign({}, b)) : boxQueue.slice(0, 3).map(color => ({ color, fill:0 }));
     let boxIndex = Number.isInteger(made.boxIndex) ? made.boxIndex : boxes.length;
-    let maxBoxes = Math.min(6, Math.max(3, Number(state?.maxBoxes || made.maxBoxes || 3)));
-    let addBoxUses = Math.min(3, Math.max(0, Number(state?.addBoxUses || made.addBoxUses || Math.max(0, maxBoxes - 3))));
+    let maxBoxes = Math.min(6, Math.max(3, Number(state?.maxBoxes || made.maxBoxes || 3) + (gamePropHas('开局空位')&&!state?.maxBoxes?1:0)));
+    let addBoxUses = Math.min(3, Math.max(0, Number(state?.addBoxUses ?? made.addBoxUses ?? 0)));
     let tray = Array.isArray(state?.tray) ? state.tray.slice(0, 5) : [];
     let over=false, seen = state?.seen || {};
     let details = Object.assign({ removed:0, packed:0, matches:0, fallen:0, maxTray:0, trayFourCount:0, trayFullCount:0, addBoxUses:0, blocked:0, progress:0, completed:false, endlessLayers:1 }, state?.details || {});
@@ -17274,6 +18153,7 @@ function showGameRecords(game, page) {
         boxIndex = Number.isInteger(made.boxIndex) ? made.boxIndex : boxes.length;
       }
     }
+    if(gamePropHas('开局空位')&&!state?.maxBoxes)refillBoxes();
     drawUI(); draw(); save();
     function save(){ if(!over) saveProgress('screw', Object.assign({ panels, boxQueue, boxes, boxIndex, maxBoxes, addBoxUses, tray, seen, details }, choiceSavePatch('screw', choice))); }
     save = registerLegacyGameSave('screw', save);
@@ -17657,7 +18537,7 @@ function showGameRecords(game, page) {
       else { ctx.beginPath(); ctx.roundRect(-p.w/2,-p.h/2,p.w,p.h,12); ctx.fill(); ctx.stroke(); }
       ctx.restore();
     }
-    function drawScrew(pt, colorId, reachable){
+    function drawScrew(pt, colorId, reachable, glow=false){
       const col=colorById(colorId).hex;
       ctx.save();
       ctx.globalAlpha = reachable ? 1 : .52;
@@ -17671,7 +18551,7 @@ function showGameRecords(game, page) {
       if(colorIndex(colorId) % 2){ ctx.moveTo(pt.x-6,pt.y); ctx.lineTo(pt.x+6,pt.y); }
       else { ctx.moveTo(pt.x-5,pt.y); ctx.lineTo(pt.x+5,pt.y); ctx.moveTo(pt.x,pt.y-5); ctx.lineTo(pt.x,pt.y+5); }
       ctx.stroke();
-      if(reachable){ ctx.strokeStyle='rgba(255,255,255,.45)'; ctx.lineWidth=1; ctx.beginPath(); ctx.arc(pt.x,pt.y,15,0,Math.PI*2); ctx.stroke(); }
+      if(reachable||glow){ if(glow){ctx.shadowColor='#ffd546';ctx.shadowBlur=12;} ctx.strokeStyle=glow?'rgba(255,213,70,.95)':'rgba(255,255,255,.45)'; ctx.lineWidth=glow?3:1; ctx.beginPath(); ctx.arc(pt.x,pt.y,15,0,Math.PI*2); ctx.stroke(); }
       ctx.restore();
     }
     function draw(){
@@ -17681,13 +18561,14 @@ function showGameRecords(game, page) {
       ctx.beginPath(); ctx.moveTo(220,20); ctx.lineTo(380,90); ctx.lineTo(292,150); ctx.closePath(); ctx.fill();
       ctx.beginPath(); ctx.moveTo(110,270); ctx.lineTo(230,330); ctx.lineTo(120,380); ctx.closePath(); ctx.fill();
       ctx.restore();
+      const lastScrewGlows = panel => gamePropHas('颜色提示') && panel.screws.filter(screw => !screw.gone).length === 1;
       const activePanels = panels.filter(p=>!p.gone).sort((a,b)=>a.z-b.z);
       activePanels.forEach(p => {
         drawPanel(p);
-        (p.screws || []).filter(s=>!s.gone).forEach(s => drawScrew(screwWorld(p, s), s.color, isScrewReachable(p, s)));
+        (p.screws || []).filter(s=>!s.gone).forEach(s => drawScrew(screwWorld(p, s), s.color, isScrewReachable(p, s), lastScrewGlows(p)));
       });
       activePanels.forEach(p => {
-        (p.screws || []).filter(s=>!s.gone && isScrewReachable(p, s)).forEach(s => drawScrew(screwWorld(p, s), s.color, true));
+        (p.screws || []).filter(s=>!s.gone && isScrewReachable(p, s)).forEach(s => drawScrew(screwWorld(p, s), s.color, true, lastScrewGlows(p)));
       });
     }
   }
@@ -17698,6 +18579,10 @@ function showGameRecords(game, page) {
     const resume = isValidSudokuProgressState(state) ? state : null;
     const made = resume && isValidSudokuPuzzle(resume.puzzle, resume.solution) ? { puzzle: resume.puzzle.slice(), solution: resume.solution.slice() } : makeSudoku(choice);
     let puzzle = made.puzzle, solution = made.solution;
+    if (!resume && gamePropHas('免费填空')) {
+      const blanks=puzzle.map((value,index)=>value?-1:index).filter(index=>index>=0);
+      shuffleArray(blanks).slice(0,3).forEach(index=>{puzzle[index]=solution[index];});
+    }
     let grid = Array.isArray((resume || state)?.grid) && (resume || state).grid.length === 81 ? (resume || state).grid.slice(0, 81) : puzzle.slice();
     grid = Array.from({ length: 81 }, (_, i) => puzzle[i] || (Number.isInteger(grid[i]) && grid[i] >= 1 && grid[i] <= 9 ? grid[i] : 0));
     let selected = Number.isInteger((resume || state)?.selected) ? (resume || state).selected : -1, hints = (resume || state)?.hints || 0, over = false, seen = (resume || state)?.seen || {};
@@ -17736,9 +18621,11 @@ function showGameRecords(game, page) {
       const theme = currentTheme();
       const mono = theme === 'mono', cardTheme = theme === 'card';
       if(cardTheme) sudokuBoard.style.cssText = 'width:100%;max-width:min(390px,64cqh);max-height:100%;aspect-ratio:1/1;position:relative;box-sizing:border-box;border:2px solid rgba(245,201,104,.72);background:#F5C968;overflow:hidden;flex:0 0 auto;box-shadow:0 16px 34px rgba(0,0,0,.42),0 0 0 1px rgba(255,255,255,.04) inset;';
-      const same = selectedFixed ? puzzle[selected] : 0, sr=row(selected), sc=col(selected);
+      const same = selectedFixed ? puzzle[selected] : 0, sr=row(selected), sc=col(selected); const remaining = Array.from({length:9}, (_,i) => ({digit:i+1, left:9-puzzle.filter(v=>v===i+1).length}));
+      const propHighlight = gamePropHas('开局高亮') ? remaining.filter(item=>item.left>0).sort((a,b)=>a.left-b.left)[0]?.digit : null;
+      qsa('.wb-sudoku-nums [data-n]',box).forEach(button=>button.classList.toggle('wb-prop-sudoku',Number(button.dataset.n)===propHighlight));
       patchElementHTML(sudokuBoard, Array.from({length:81},(_,i)=>{
-        const r = row(i), c = col(i), v = grid[i] || 0;
+        const r = row(i), c = col(i), v = grid[i] || 0; const propHi=!!v&&v===propHighlight;
         const fixed = !!puzzle[i], sel = i === selected, peer = selected >= 0 && (r === sr || c === sc);
         const sameNum = !!(same && fixed && puzzle[i] === same), wrong = !fixed && hasRuleConflict(i);
         const monoDarkFixed = mono && selectedFixed && (sameNum || sel);
@@ -17748,7 +18635,7 @@ function showGameRecords(game, page) {
         const border = 'border-left:'+(c%3===0?'1.5px solid '+heavy:'1px solid '+line)+';border-right:'+(c%3===2?'1.5px solid '+heavy:'1px solid '+line)+';border-top:'+(r%3===0?'1.5px solid '+heavy:'1px solid '+line)+';border-bottom:'+(r%3===2?'1.5px solid '+heavy:'1px solid '+line)+';';
         const outline = sel ? 'outline:2px solid '+(cardTheme ? '#C9182B' : 'var(--wb-accent)')+';outline-offset:-3px;' : '';
         const shadow = wrong ? 'box-shadow:inset 0 0 0 2px '+(cardTheme ? '#FF3048' : '#ef4444')+';' : (peer && !sameNum ? 'box-shadow:inset 0 0 0 999px '+(cardTheme ? 'rgba(201,24,43,.13)' : 'rgba(125,185,216,.10)')+';' : '');
-        const cls = ['wb-sudoku-tile', fixed?'fixed':'mutable', sel?'sel':'', peer?'peer':'', sameNum?'same':'', wrong?'wrong':''].filter(Boolean).join(' ');
+        const cls = ['wb-sudoku-tile', fixed?'fixed':'mutable', sel?'sel':'', peer?'peer':'', sameNum?'same':'', propHi?'wb-prop-sudoku':'', wrong?'wrong':''].filter(Boolean).join(' ');
         return '<button type="button" data-sudoku-cell="1" data-i="'+i+'" class="'+cls+'" style="position:absolute;left:'+((c*100)/9)+'%;top:'+((r*100)/9)+'%;width:'+(100/9)+'%;height:'+(100/9)+'%;display:flex;align-items:center;justify-content:center;margin:0;padding:0;box-sizing:border-box;border-radius:0;font-weight:900;font-size:clamp(15px,3.1vh,24px);line-height:1;background:'+bg+';color:'+color+';'+border+outline+shadow+'">'+(v ? String(v) : '')+'</button>';
       }).join(''));
     }
@@ -17804,14 +18691,14 @@ function showGameRecords(game, page) {
       {r:56, color:'#7cc66a', name:'蜜'}, {r:68, color:'#f3c04f', name:'菠'}, {r:82, color:'#2a9d55', name:'瓜'}
     ];
     let balls = Array.isArray(state?.balls) ? state.balls.map(b => Object.assign({ a:0, av:0 }, b)) : [];
-    let next = Number.isInteger(state?.next) ? state.next : randNext();
+    let next = Number.isInteger(state?.next) ? state.next : gamePropHas('开局大果') ? randLargeFruit() : randNext();
     let score = state?.score || 0, seen = state?.seen || {}, over = false, dropping = false;
     let details = state?.details || { mergeCounts:{}, crisisResolves:0, wasNearTop:false, finalCounts:{} };
     let aiming = false, aimX = null, lastTouchDrop = 0;
     let watermelonBgCache = null;
     const fruitCanvasCache = {};
     let frameId = null, dropTimer = null, cacheWarmId = null, cacheWarmUsesIdle = false, cacheWarmIndex = 3, destroyed = false;
-    let lastFrameAt = null, lastDrawAt = -Infinity, accumulator = 0, needsDraw = true;
+    let lastFrameAt = null, lastDrawAt = -Infinity, accumulator = 0, needsDraw = true, dropsMade = Number(state?.dropsMade ?? state?.balls?.length ?? 0);
     let sleeping = balls.length === 0, stableSteps = 0, mergedThisStep = false;
     save = registerLegacyGameSave('watermelon', save, () => {
       destroyed = true;
@@ -17902,15 +18789,25 @@ function showGameRecords(game, page) {
       if (!over && !destroyed && !gamePaused && !doc.hidden && (!sleeping || aiming)) ensureFrame();
     }
     function randNext(){ return Math.floor(Math.random()*3); }
+    function randLargeFruit(){ return 1 + Math.floor(Math.random()*2); }
     function clientX(e){ const r=c.getBoundingClientRect(); return Math.max(18, Math.min(W-18, (e.clientX-r.left) * W / r.width)); }
-    function save(force){ if(over) return; saveProgress('watermelon', { balls: balls.map(b=>({x:b.x,y:b.y,vx:b.vx,vy:b.vy,l:b.l,a:b.a||0,av:b.av||0})), next, score, seen, details }, force ? { immediate:true } : undefined); }
+    function save(force){ if(over) return; saveProgress('watermelon', { balls: balls.map(b=>({x:b.x,y:b.y,vx:b.vx,vy:b.vy,l:b.l,a:b.a||0,av:b.av||0})), next, ...(gamePropHas('开局大果')?{dropsMade}:{}), score, seen, details }, force ? { immediate:true } : undefined); }
     function wakePhysics(){ cancelFruitCacheWarm(); sleeping=false; stableSteps=0; lastFrameAt=null; accumulator=0; ensureFrame(); }
-    function drop(x){ if(gamePaused||over||dropping) return; aiming=false; aimX=null; const f=fruits[next]; balls.push({x, y:f.r+6, vx:0, vy:0, l:next, a:0,av:0}); next=randNext(); dropping=true; dropTimer=view.setTimeout(()=>{ dropping=false; dropTimer=null; },180); if(x < f.r + 12 || x > W - f.r - 12) speak('watermelon','drop_edge'); needsDraw=true; wakePhysics(); }
+    function drop(x){ if(gamePaused||over||dropping) return; aiming=false; aimX=null; const f=fruits[next]; balls.push({x, y:f.r+6, vx:0, vy:0, l:next, a:0,av:0}); dropsMade++; next=(gamePropHas('开局大果')&&dropsMade<3)?randLargeFruit():randNext(); dropping=true; dropTimer=view.setTimeout(()=>{ dropping=false; dropTimer=null; },180); if(x < f.r + 12 || x > W - f.r - 12) speak('watermelon','drop_edge'); needsDraw=true; wakePhysics(); }
     function step(){ if(gamePaused||over||sleeping) return; const previousScore=score; mergedThisStep=false; balls.forEach(b=>{ b.px=b.x; b.py=b.y; b.pa=b.a||0; const f=fruits[b.l]; b.vy+=0.45; b.x+=b.vx; b.y+=b.vy; b.a=(b.a||0)+(b.av||0); b.av=(b.av||0)*0.985; if(b.x<f.r){ b.x=f.r; b.vx=Math.abs(b.vx)*0.58; b.av += b.vx / f.r * 0.08; } if(b.x>W-f.r){ b.x=W-f.r; b.vx=-Math.abs(b.vx)*0.58; b.av += b.vx / f.r * 0.08; } if(b.y>H-f.r){ b.y=H-f.r; b.vy*=-0.38; b.av += b.vx / f.r * 0.16; b.vx*=0.985; b.av*=0.94; if(Math.abs(b.vy)<.45) b.vy=0; } });
       for(let k=0;k<4;k++) collide();
       if(mergedThisStep) balls = balls.filter(Boolean);
       if(score !== previousScore) setScore('watermelon', score);
-      const status = inspectBoard();
+      let status = inspectBoard();
+      if (status.gameOver && balls.length && gamePropOnce('防溢护栏','guard')) {
+        const crossing = balls.filter(ball => ball.y - fruits[ball.l].r < 36 && Math.abs(ball.vy)<.25);
+        const pool = crossing.length ? crossing : balls;
+        balls.splice(balls.indexOf(pool[Math.floor(Math.random()*pool.length)]),1);
+        status = inspectBoard();
+        status.gameOver = false;
+        needsDraw = true;
+        save(true);
+      }
       checkWarnings(status);
       if(details.wasNearTop && !status.nearTop && status.recovered){ details.crisisResolves++; details.wasNearTop=false; }
       if(status.nearTop) details.wasNearTop = true;
@@ -18262,6 +19159,7 @@ function showGameRecords(game, page) {
     let blue = Array.isArray(state?.blue) ? state.blue.map(v => Number.isFinite(Number(v)) ? Number(v) : -1) : [-1,-1,-1,-1];
     let turn = state?.turn || (state?.firstMover === 'ta' ? 'blue' : 'red'), dice = state?.dice || 0, rolled = !!state?.rolled, busy=false, over=false, redSixStreak = state?.redSixStreak || 0, blueSixStreak = state?.blueSixStreak || 0, turnCount = state?.turnCount || 0, diceRolling=false, diceRollingSide='', diceTimer=null, diceAutoTimer=null, diceStopper=null, diceFace=dice || 1;
     let details = state?.details || { userCaptures:0, charCaptures:0, userMaxSixStreak:redSixStreak || 0, charMaxSixStreak:blueSixStreak || 0, loserHangar:0, loserOnBoard:0 };
+    details.userRolls = Number(details.userRolls ?? Math.floor((turnCount + (turn==='blue'?1:0))/2));
     details.userFlights = Number(details.userFlights || 0);
     details.charFlights = Number(details.charFlights || 0);
 	    let cheatLeft = Number.isInteger(state?.cheatLeft) ? state.cheatLeft : CHEAT_MAX, cheatAttempted = !!state?.cheatAttempted, undoStack = Array.isArray(state?.undoStack) ? state.undoStack : [];
@@ -18317,7 +19215,7 @@ function showGameRecords(game, page) {
       diceRolling = true;
       diceRollingSide = side || '';
       busy = true;
-      const finalDice = roll();
+      const finalDice=roll();
       diceFace = dice || 1;
       setDiceDisplay(diceFace, true);
       draw();
@@ -18338,7 +19236,11 @@ function showGameRecords(game, page) {
       diceStopper = stop;
       diceAutoTimer = setTimeout(()=>stop(false), Math.max(300, autoMs || 1200));
     }
-    function legal(arr,d){ const n = Number(d) || 0; return arr.map((p,i)=> canMove(Number(p),n) ? i : -1).filter(i=>i>=0); }
+    function legal(arr,d){
+      const n=Number(d)||0;
+      const takeoff=arr===red && details.userRolls===1 && gamePropHas('起飞特权') && n===5;
+      return arr.map((p,i)=>canMove(Number(p),n)||(takeoff&&p<0)?i:-1).filter(i=>i>=0);
+    }
     function canMove(pos,d){ if(pos<0) return d===6; return pos+d<=FINAL_POS; }
     function nextPos(pos,d){ return Number(pos)<0 ? 0 : Math.min(FINAL_POS, Number(pos)+Number(d)); }
     function flightTarget(pos){ return ludoFlightMap.get(Number(pos)); }
@@ -18349,7 +19251,7 @@ function showGameRecords(game, page) {
       toast('呜呼！');
       speak('ludo', side === 'red' ? 'user_flight' : 'char_flight');
     }
-    function rollRed(){ pushUndo(); animateDice('red', 1200, value=>{ turnCount++; dice = Math.max(1, Math.min(6, Number(value) || 1)); rolled=true; busy=false; redSixStreak = dice===6 ? redSixStreak + 1 : 0; blueSixStreak = 0; details.userMaxSixStreak = Math.max(details.userMaxSixStreak || 0, redSixStreak); if(dice===6) speak('ludo','roll_6'); const moves=legal(red,dice); draw(); if(!moves.length) { speak('ludo','no_move'); toast(dice===6?'没有可移动棋子':'需要掷到6才能让停机坪棋子起飞'); setTimeout(endTurn,650); } else if(dice===6 && red.some(p=>Number(p)<0)) toast('掷到6了，点击一枚棋子起飞'); save(); }); }
+    function rollRed(){ pushUndo(); animateDice('red', 1200, value=>{ turnCount++; details.userRolls++; dice=Math.min(6,Math.max(1,Number(value)||1)+(details.tailwind?1:0)); details.tailwind=false; rolled=true; busy=false; redSixStreak = dice===6 ? redSixStreak + 1 : 0; blueSixStreak = 0; details.userMaxSixStreak = Math.max(details.userMaxSixStreak || 0, redSixStreak); if(dice===6) speak('ludo','roll_6'); const moves=legal(red,dice); draw(); if(!moves.length) { speak('ludo','no_move'); toast(dice===6?'没有可移动棋子':'需要掷到6才能让停机坪棋子起飞'); setTimeout(endTurn,650); } else if(dice===6 && red.some(p=>Number(p)<0)) toast('掷到6了，点击一枚棋子起飞'); save(); }); }
     function moveRed(i){
       const moves=legal(red,dice);
       if(turn!=='red'||!rolled||!moves.includes(i)) return;
@@ -18362,8 +19264,8 @@ function showGameRecords(game, page) {
       const target=flightTarget(landed);
       red[i]=landed;
       if(wasHome) speak('ludo','user_takeoff');
-      if(target!=null){ busy=true; draw(); announceFlight('red'); setTimeout(()=>{ if(over) return; red[i]=target; busy=false; afterMove('red'); },520); return; }
-      afterMove('red');
+      if(target!=null){ busy=true; draw(); announceFlight('red'); setTimeout(()=>{ if(over) return; red[i]=target; busy=false; afterMove('red',i); },520); return; }
+      afterMove('red',i);
     }
     function robot(){ if(over||gamePaused) return; animateDice('blue', 900, value=>{ turnCount++; rolled=true; busy=true; blueSixStreak = value===6 ? blueSixStreak + 1 : 0; redSixStreak = 0; details.charMaxSixStreak = Math.max(details.charMaxSixStreak || 0, blueSixStreak); draw(); setTimeout(()=>{ const moves=legal(blue,value); if(moves.length){ const i=chooseRobot(moves, value); const wasHome=blue[i]<0; const landed=nextPos(blue[i],value); const target=flightTarget(landed); blue[i]=landed; if(wasHome) speak('ludo','char_takeoff'); if(target!=null){ draw(); announceFlight('blue'); setTimeout(()=>{ if(over) return; blue[i]=target; afterMove('blue'); },520); return; } afterMove('blue'); } else endTurn(); },450); }); }
     function globalPos(side,pos){ return pos>=0 && pos<40 ? (offset[side] + pos) % 40 : -1; }
@@ -18404,7 +19306,12 @@ function showGameRecords(game, page) {
       return top[Math.floor(Math.random() * top.length)].i;
     }
     function sideArr(side){ return side === 'red' ? red : blue; }
-    function afterMove(side){ capture(side); if(sideArr(side).some(p=>p>=40&&p<FINAL_POS)) speak('ludo','near_finish'); draw(); save(); if(checkWin(side)) return; if(dice===6){ turn=side; rolled=false; busy=false; if(side==='blue') setTimeout(robot,650); else draw(); save(); } else endTurn(); }
+    function afterMove(side,index){
+      if(side==='red'&&gamePropHas('顺风尾流')){
+        const pos=globalPos(side,red[index]);
+        if(pos>=0) details.tailwind=blue.some(piece=>{const other=globalPos('blue',piece);return other>=0&&(pos+1)%40===other;});
+      }
+      capture(side); if(sideArr(side).some(p=>p>=40&&p<FINAL_POS)) speak('ludo','near_finish'); draw(); save(); if(checkWin(side)) return; if(dice===6){ turn=side; rolled=false; busy=false; if(side==='blue') setTimeout(robot,650); else draw(); save(); } else endTurn(); }
     function capture(side){ const otherSide=side==='red'?'blue':'red', mine=sideArr(side), other=sideArr(otherSide); mine.forEach(p=>{ const gp=globalPos(side,p); if(gp<0) return; other.forEach((q,i)=>{ if(globalPos(otherSide,q)===gp){ other[i]=-1; if(side==='red') details.userCaptures++; else details.charCaptures++; speak('ludo', side==='red' ? 'user_capture' : 'char_capture'); } }); }); }
     function checkWin(side){ const arr=sideArr(side); if(arr.every(p=>Number(p)>=FINAL_POS)){ over=true; const loser=side==='red'?blue:red; details.loserHangar = loser.filter(p=>Number(p)<0).length; details.loserOnBoard = loser.filter(p=>Number(p)>=0 && Number(p)<FINAL_POS).length; const meta = { consecutiveSixes:redSixStreak, userHomeAll:red.every(p=>p<0), opponentOnePieceLeft: side==='red' ? blue.filter(p=>Number(p)>=FINAL_POS).length>=3 : red.filter(p=>Number(p)>=FINAL_POS).length>=3, userFlights:details.userFlights || 0, charFlights:details.charFlights || 0, details }; if(side==='red'){ { const curScore = scores().ludo; setScore('ludo', ((curScore && typeof curScore === 'object' ? curScore.user : curScore) || 0) + 1); } speak('ludo','user_win'); showGameOver('ludo','你赢了','本局分数：1胜，回合数：'+turnCount, null, meta); } else { speak('ludo','user_lose'); showGameOver('ludo','游戏结束','本局分数：0胜（TA获胜），回合数：'+turnCount, null, meta); } return true; } return false; }
     function endTurn(){ turn=turn==='red'?'blue':'red'; rolled=false; dice=0; busy=false; draw(); save(); if(turn==='blue') setTimeout(robot,650); }
@@ -18427,17 +19334,19 @@ function showGameRecords(game, page) {
   function startGuessNumber(state) {
     const box = qs('#wb-gamebox');
     let answer = state?.answer || shuffleArray('0123456789'.split('')).slice(0,4).join('');
+    const propExclude=gamePropHas('开局排雷')
+      ? (state?.propExclude || Array.from('0123456789').find(digit => !answer.includes(digit))) : '';
     let tries = state?.tries || 0, history = Array.isArray(state?.history) ? state.history : [], over=false;
     const mobileInput = isMobileHost();
-    box.innerHTML = '<div class="wb-guess-panel wb-number-guess"><div class="wb-guess-title">猜数字</div><div class="wb-muted">角色想好了一个四位数。输入四位不重复数字，提示会显示“数字对几个、位置对几个”。</div><div class="wb-guess-row"><input class="wb-input" id="wb-num-guess" inputmode="' + (mobileInput ? 'none' : 'numeric') + '" maxlength="4" placeholder="输入四位数" ' + (mobileInput ? 'readonly autocomplete="off"' : '') + '><button class="wb-btn primary" id="wb-num-submit">猜</button></div><div class="wb-num-keypad" id="wb-num-keypad">' + '1234567890'.split('').map(n=>'<button class="wb-btn" data-num="'+n+'" type="button">'+n+'</button>').join('') + '<button class="wb-btn" data-act="back" type="button">退格</button><button class="wb-btn" data-act="clear" type="button">清空</button></div><div class="wb-guess-history" id="wb-num-history"></div></div>';
+    box.innerHTML = '<div class="wb-guess-panel wb-number-guess"><div class="wb-guess-title">猜数字</div><div class="wb-muted">角色想好了一个四位数。输入四位不重复数字，提示会显示“数字对几个、位置对几个”。</div><div class="wb-guess-row"><input class="wb-input" id="wb-num-guess" inputmode="' + (mobileInput ? 'none' : 'numeric') + '" maxlength="4" placeholder="输入四位数" ' + (mobileInput ? 'readonly autocomplete="off"' : '') + '><button class="wb-btn primary" id="wb-num-submit">猜</button></div><div class="wb-num-keypad" id="wb-num-keypad">' + '1234567890'.split('').map(n=>'<button class="wb-btn" data-num="'+n+'" type="button"'+(n===propExclude?' disabled aria-label="'+n+' 已排除"':'')+'>'+n+(n===propExclude?' ×':'')+'</button>').join('') + '<button class="wb-btn" data-act="back" type="button">退格</button><button class="wb-btn" data-act="clear" type="button">清空</button></div><div class="wb-guess-history" id="wb-num-history"></div></div>';
     draw(); save();
     qs('#wb-num-submit').onclick = submit; qs('#wb-num-guess').onkeydown = e => { if(e.key==='Enter') submit(); };
     qsa('#wb-num-keypad .wb-btn', box).forEach(btn => btn.onclick = () => { const input=qs('#wb-num-guess'); if(!input) return; if(btn.dataset.num){ if(input.value.length<4 && !input.value.includes(btn.dataset.num)) input.value += btn.dataset.num; if(!mobileInput) input.focus(); return; } if(btn.dataset.act==='back') input.value=input.value.slice(0,-1); if(btn.dataset.act==='clear') input.value=''; if(!mobileInput) input.focus(); });
     function save(){ if(!over) saveProgress('guessnumber', { answer, tries, history }); }
     save = registerLegacyGameSave('guessnumber', save);
     function hintText(guess, nums, pos){ return '数字对 ' + nums + ' 个，位置对 ' + pos + ' 个。'; }
-    function submit(){ if(gamePaused||over) return; const input=qs('#wb-num-guess'); const g=(input.value||'').trim(); if(!/^\d{4}$/.test(g) || new Set(g).size!==4){ toast('请输入四位不重复数字'); return; } tries++; let pos=0, nums=0; for(let i=0;i<4;i++){ if(g[i]===answer[i]) pos++; if(answer.includes(g[i])) nums++; } const text=hintText(g, nums, pos); history.unshift({ guess:g, nums, pos, text }); input.value=''; if(pos===4){ over=true; const cur=scores().guessnumber; setScore('guessnumber', ((cur&&typeof cur==='object'?cur.user:cur)||0)+1); speak('guessnumber','user_win'); draw(); showGameOver('guessnumber','你猜中了','猜数次数：'+tries+'次', 'user_win', { tries, details:{ guesses:history.slice().reverse().map(x=>({ guess:x.guess, nums:x.nums, pos:x.pos })) } }); return; } if(tries>=6) speak('guessnumber','many_tries'); else speak('guessnumber', pos>=3||nums>=4?'very_close':(pos>=2||nums>=3?'close':(nums===0?'miss':'guess'))); draw(); save(); }
-    function draw(){ const h=qs('#wb-num-history'); patchElementHTML(h, history.length ? history.map(x=>'<div class="wb-guess-item"><b>'+esc(x.guess)+'</b>　'+esc(hintText(x.guess, x.nums, x.pos))+'</div>').join('') : '<div class="wb-muted">还没有猜测记录。</div>'); }
+    function submit(){ if(gamePaused||over) return; if(propExclude){const input=qs('#wb-num-guess');if(input&&input.value.includes(propExclude)){toast('该数字已被开局排雷排除');return;}} const input=qs('#wb-num-guess'); const g=(input.value||'').trim(); if(!/^\d{4}$/.test(g) || new Set(g).size!==4){ toast('请输入四位不重复数字'); return; } tries++; let pos=0, nums=0; for(let i=0;i<4;i++){ if(g[i]===answer[i]) pos++; if(answer.includes(g[i])) nums++; } const text=hintText(g, nums, pos)+(gamePropActive('首轮提示')&&tries===1?' 答案中最大的数字是'+(Math.max(...answer.split('').map(Number))%2?'奇数':'偶数'):''); history.unshift({ guess:g, nums, pos, text }); input.value=''; if(pos===4){ over=true; const cur=scores().guessnumber; setScore('guessnumber', ((cur&&typeof cur==='object'?cur.user:cur)||0)+1); speak('guessnumber','user_win'); draw(); showGameOver('guessnumber','你猜中了','猜数次数：'+tries+'次', 'user_win', { tries, details:{ guesses:history.slice().reverse().map(x=>({ guess:x.guess, nums:x.nums, pos:x.pos })) } }); return; } if(tries>=6) speak('guessnumber','many_tries'); else speak('guessnumber', pos>=3||nums>=4?'very_close':(pos>=2||nums>=3?'close':(nums===0?'miss':'guess'))); draw(); save(); }
+    function draw(){ const h=qs('#wb-num-history'); patchElementHTML(h, history.length ? history.map(x=>'<div class="wb-guess-item"><b>'+esc(x.guess)+'</b>　'+esc(x.text || hintText(x.guess, x.nums, x.pos))+'</div>').join('') : '<div class="wb-muted">还没有猜测记录。</div>'); }
   }
 
   async function createWordGuessRounds(count, forceFallback, scope) {
@@ -18964,6 +19873,8 @@ function showGameRecords(game, page) {
     const c=qs('#wb-canvas'), ctx=c.getContext('2d'), W=10,H=20,S=30;
     const shapes=[[[1,1,1,1]],[[1,1],[1,1]],[[0,1,0],[1,1,1]],[[1,0,0],[1,1,1]],[[0,0,1],[1,1,1]],[[1,1,0],[0,1,1]],[[0,1,1],[1,1,0]]];
     let board = Array.isArray(state?.board) && state.board.length === H ? state.board : Array.from({length:H},()=>Array(W).fill(0));
+    let propRescue = gamePropPending('防手滑气垫') || gamePropHas('防手滑气垫');
+    let previewPiece=gamePropHas('预知之眼')?(state?.previewPiece||newPiece()):null;
     let piece = state?.piece || newPiece(), nextPiece = state?.nextPiece || newPiece(), score = state?.score || 0, tetrisSeen = state?.seen || {}, totalLines = state?.totalLines || 0, over=false;
     let details = state?.details || { lineClears:{1:0,2:0,3:0,4:0}, rescues:0 };
     let actionLineAt = state?.actionLineAt || {};
@@ -18974,7 +19885,7 @@ function showGameRecords(game, page) {
     setScore('tetris', score);
     function cloneShape(s){ return s.map(r=>r.slice()); }
     function newPiece(){ const s=cloneShape(shapes[Math.floor(Math.random()*shapes.length)]); return {s,x:3,y:0}; }
-	    function save(){ if(!over) saveProgress('tetris', { board, piece, nextPiece, score, seen:tetrisSeen, totalLines, actionLineAt, controlsHidden: controlMode !== 'keys', controlMode, details }); }
+	    function save(){ if(!over) saveProgress('tetris', { board, piece, nextPiece, previewPiece, score, seen:tetrisSeen, totalLines, actionLineAt, controlsHidden: controlMode !== 'keys', controlMode, details }); }
     save = registerLegacyGameSave('tetris', save);
     function markTetris(k){ if(!tetrisSeen[k]){ tetrisSeen[k]=1; speak('tetris',k); } }
     function markTimedTetrisAction(k){ const now=Date.now(); if(now >= (actionLineAt[k] || 0)){ speak('tetris', k); actionLineAt[k]=now + 60000; } }
@@ -19009,7 +19920,7 @@ function showGameRecords(game, page) {
     function move(dx,dy){ if (gamePaused) return false; const p={s:piece.s,x:piece.x+dx,y:piece.y+dy}; if(!hit(p)){ piece=p; if(dx) markTetris('move'); return true; } return false; }
     function rot(){ const s=piece.s[0].map((_,i)=>piece.s.map(r=>r[i]).reverse()); const p={s,x:piece.x,y:piece.y}; if(!hit(p)) piece=p; }
     function pileHeight(){ const first=board.findIndex(r=>r.some(Boolean)); return first < 0 ? 0 : H - first; }
-    function tick(){ if(over || gamePaused) return; if(!move(0,1)){ piece.s.forEach((r,y)=>r.forEach((v,x)=>{ if(v&&piece.y+y>=0) board[piece.y+y][piece.x+x]=1; })); const beforeHeight=pileHeight(); let cleared=0; board=board.filter(r=>{ if(r.every(Boolean)){ cleared++; return false; } return true; }); while(board.length<H) board.unshift(Array(W).fill(0)); const afterHeight=pileHeight(); if(beforeHeight >= Math.ceil(H * 2 / 3) && afterHeight <= Math.floor(H / 3)) details.rescues++; if(cleared){ details.lineClears[cleared] = (details.lineClears[cleared] || 0) + 1; totalLines += cleared; score += [0,100,300,500,800][cleared]; setScore('tetris',score); speak('tetris','line_'+cleared); if(score>=500&&score<600) speak('tetris','score_500'); if(score>=1500&&score<1600) speak('tetris','score_1500'); const milestone = Math.floor(score / 500) * 500; if(milestone >= 2000 && !tetrisSeen['score_'+milestone]){ tetrisSeen['score_'+milestone]=1; speak('tetris','score_2000_plus'); } } if(!tetrisSeen.danger && board.slice(0,5).some(r=>r.some(Boolean))){ markTetris('danger'); } piece=nextPiece; nextPiece=newPiece(); if(hit(piece)){ over=true; clearInterval(tetrisTimer); speak('tetris','gameover'); showGameOver('tetris', '游戏结束', '本局分数：' + score + '分，消除' + totalLines + '行', null, { lines: totalLines, details }); return; } } draw(); save(); }
+    function tick(){ if(over || gamePaused) return; if(!move(0,1)){ piece.s.forEach((r,y)=>r.forEach((v,x)=>{ if(v&&piece.y+y>=0) board[piece.y+y][piece.x+x]=1; })); const beforeHeight=pileHeight(); let cleared=0; board=board.filter(r=>{ if(r.every(Boolean)){ cleared++; return false; } return true; }); while(board.length<H) board.unshift(Array(W).fill(0)); const afterHeight=pileHeight(); if(beforeHeight >= Math.ceil(H * 2 / 3) && afterHeight <= Math.floor(H / 3)) details.rescues++; if(cleared){ details.lineClears[cleared] = (details.lineClears[cleared] || 0) + 1; totalLines += cleared; score += [0,100,300,500,800][cleared]; setScore('tetris',score); speak('tetris','line_'+cleared); if(score>=500&&score<600) speak('tetris','score_500'); if(score>=1500&&score<1600) speak('tetris','score_1500'); const milestone = Math.floor(score / 500) * 500; if(milestone >= 2000 && !tetrisSeen['score_'+milestone]){ tetrisSeen['score_'+milestone]=1; speak('tetris','score_2000_plus'); } } if(!tetrisSeen.danger && board.slice(0,5).some(r=>r.some(Boolean))){ markTetris('danger'); } piece=nextPiece; nextPiece=previewPiece||newPiece(); if(previewPiece)previewPiece=newPiece(); if(hit(piece) && propRescue && gamePropOnce('防手滑气垫','rescue')){ board.pop(); board.unshift(Array(W).fill(0)); while(hit(piece)&&piece.y>-piece.s.length)piece.y--; } if(hit(piece)){ over=true; clearInterval(tetrisTimer); speak('tetris','gameover'); showGameOver('tetris', '游戏结束', '本局分数：' + score + '分，消除' + totalLines + '行', null, { lines: totalLines, details }); return; } } draw(); save(); }
     function tetrisBackground(){
       const theme = currentTheme();
       if (tetrisBgCache && tetrisBgCache.key === theme) return tetrisBgCache.canvas;
@@ -19032,7 +19943,7 @@ function showGameRecords(game, page) {
       return off;
     }
     function drawPreview(night, mono){ const panel={x:206,y:10,w:84,h:84}, s=nextPiece.s, cell=13; ctx.fillStyle=mono?'#f7f7f7':(night?'rgba(17,24,39,.88)':'rgba(255,250,242,.92)'); ctx.fillRect(panel.x,panel.y,panel.w,panel.h); ctx.strokeStyle=mono?'#111':(night?'rgba(255,255,255,.2)':'rgba(80,55,48,.22)'); ctx.strokeRect(panel.x+.5,panel.y+.5,panel.w-1,panel.h-1); ctx.fillStyle=mono?'#111':(night?'#f5eafa':'#5d4038'); ctx.font='12px Georgia, serif'; ctx.fillText('下一块', panel.x+10, panel.y+17); const ox=panel.x+(panel.w-s[0].length*cell)/2, oy=panel.y+34+(42-s.length*cell)/2; s.forEach((r,y)=>r.forEach((v,x)=>{ if(v){ ctx.fillStyle=mono?'#111111':'#ef8f7a'; ctx.fillRect(ox+x*cell+1,oy+y*cell+1,cell-2,cell-2); } })); }
-    function draw(){ const night=isNightTheme(), mono=currentTheme() === 'mono'; ctx.drawImage(tetrisBackground(),0,0); const drawCell=(x,y,col)=>{ ctx.fillStyle=col; ctx.fillRect(x*S+1,y*S+1,S-2,S-2); }; board.forEach((r,y)=>r.forEach((v,x)=>v&&drawCell(x,y,mono?'#3b3b3b':'#9ccbbb'))); piece.s.forEach((r,y)=>r.forEach((v,x)=>v&&drawCell(piece.x+x,piece.y+y,mono?'#111111':'#ef8f7a'))); drawPreview(night, mono); ctx.fillStyle=mono?'#111':(night?'rgba(255,255,255,.92)':'rgba(80,55,48,.88)'); ctx.font='bold 16px system-ui, sans-serif'; ctx.fillText('消除 ' + totalLines + ' 行', 12, 24); }
+    function draw(){ const night=isNightTheme(), mono=currentTheme() === 'mono'; ctx.drawImage(tetrisBackground(),0,0); const drawCell=(x,y,col)=>{ ctx.fillStyle=col; ctx.fillRect(x*S+1,y*S+1,S-2,S-2); }; board.forEach((r,y)=>r.forEach((v,x)=>v&&drawCell(x,y,mono?'#3b3b3b':'#9ccbbb'))); piece.s.forEach((r,y)=>r.forEach((v,x)=>v&&drawCell(piece.x+x,piece.y+y,mono?'#111111':'#ef8f7a'))); drawPreview(night, mono); if(gamePropHas('预知之眼')){ctx.save();ctx.translate(0,90);const old=nextPiece;nextPiece=previewPiece;drawPreview(night,mono);nextPiece=old;ctx.restore();} ctx.fillStyle=mono?'#111':(night?'rgba(255,255,255,.92)':'rgba(80,55,48,.88)'); ctx.font='bold 16px system-ui, sans-serif'; ctx.fillText('消除 ' + totalLines + ' 行', 12, 24); }
   }
 
   function controlModeLabel(mode) {
