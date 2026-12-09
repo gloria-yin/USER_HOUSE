@@ -1,17 +1,17 @@
 import { getRequestHeaders } from '../../../../../../script.js';
 import { user_avatar as tavernUserAvatar } from '../../../../../personas.js';
 import { yaml } from '../../../../../../lib.js';
-import { EXTENSION_VERSION } from '../core/metadata.js';
+import { EXTENSION_VERSION } from '../core/metadata.js?v=5.0.1';
 import { GAME_PROP_DEFINITIONS, GAME_PROP_BEHAVIORS, normalizePropQueue, grantGameProp, nextGameProp, consumeGameProp, sellGameProp, gridThreatCells, clearLeastFilledLine, shiftedBomb } from './game-props.js?v=props-4';
 import { mountGachaReference } from './gacha-reference-machine.js?v=5.0.0';
 import { DEFAULT_LINES, PROMPT_TEMPLATES } from './wanban-prompts.js';
 import { NUMBER_KLOTSKI_BEST_STORAGE_KEY, createNumberKlotskiGame, isNumberKlotskiSolved, isSolvableNumberKlotskiBoard } from '../games/number-klotski.js?v=props-4';
-import { createNonogramGame } from '../games/nonogram.js?v=4.3.16';
+import { createNonogramGame } from '../games/nonogram.js?v=5.0.1';
 import { canSpiderDeal, spiderAutoDealState, spiderCardLayout, spiderDealColumns } from '../games/spider-rules.js?v=4.3.5';
 import { ROLE_DEFAULTS, isolatedRole, freshRoleSourceForCard, withRoleContext, characterCardText } from './role-context.js?v=4.3.5-role-switch';
 import { playPetFrames, transferPetFrames, queuePetAppearance } from './pet-animation.js';
 import { decodeStoredJSON, writeStoredJSON, compactLegacyStorage, clearStoredJSONCache } from './storage.js?v=4.3.5-content-6';
-import { createContentArchive } from './content-archive.js?v=1';
+import { createContentArchive } from './content-archive.js?v=2';
 import { parsePetInfo, parsePetStoryLines, assertPetInfo } from './pet-info.js';
 import { petStoryMemoryText } from './pet-memory.js';
 import { parseGeneratedJson } from './generated-json.js';
@@ -222,7 +222,10 @@ export async function initWanbanXiaowu(options = {}) {
   const progressDeleteCache = new Set();
   let pendingRecords = null;
   let recordsCache = null;
-  const pendingRecordGames = new Set();
+  const pendingRecordGames = new Map();
+  const recordDatabaseWrites = new Map();
+  const failedRecordGames = new Set();
+  let importingRecords = false;
   let recordsSaveTimer = null;
   let recordsSaveStartedAt = 0;
   let progressCache = null;
@@ -526,7 +529,7 @@ export async function initWanbanXiaowu(options = {}) {
     snake: '用方向键或手机方向按钮控制蛇吃食物。每吃一次会变长，后期速度会更快；撞墙或撞到自己就结束。',
     game2048: '上下左右滑动数字块，相同数字相撞会合并。正常版为4×4，爽玩版为6×6且最终分数减半；数字可继续合成到65536。',
     numberklotski: '经典数字滑块解谜。开局选择4×4、5×5或6×6，把空格上下左右相邻的数字滑入空格，最终按从左到右、从上到下的升序排列，空格回到右下角即可完成。每张棋盘都由完成局面经过合法移动打乱，保证可解；没有关卡、失败或倒计时。计分公式为“基础分＋低步数奖励＋速度奖励”：4×4为1600＋max(0,120－步数)×6＋min(600,max(0,300－用时秒数)×2)；5×5为3200＋max(0,300－步数)×7＋min(1200,max(0,600－用时秒数)×2)；6×6为6000＋max(0,650－步数)×8＋min(2400,max(0,1200－用时秒数)×2)。下方可撤回最近200步，撤回不减少已计步数；重新打乱会在确认后清空本局步数和用时。',
-    nonogram: '数织（Nonogram/Picross）是根据行列线索还原图案的逻辑填格游戏。每个数字是一组连续黑格的长度，行从左到右，列从上到下，两组之间至少隔一格。0表示整行或整列为空。点击格子填黑，再点一次清空。电脑上也可以右键标×。每局最多提示5次，每次涂满并锁定答案中的一个黑格，扣1分。黑格符合全部线索时自动结算。简单5×5、中等8×8、困难10×10。',
+    nonogram: '数织（Nonogram/Picross）是根据行列线索还原图案的逻辑填格游戏。每个数字是一组连续黑格的长度，行从左到右，列从上到下，两组之间至少隔一格。0表示整行或整列为空。点击格子填黑，再点一次清空。点下方「× 标记」可切换标记模式，再点格子标×或取消；电脑上也可以右键标×。每局最多提示5次，每次涂满并锁定答案中的一个黑格，扣1分。黑格符合全部线索时自动结算。简单5×5、中等8×8、困难10×10。',
     watermelon: '选择落点投放水果，相同水果碰到会合成更大的水果。水果堆超过顶部警戒线时结束。',
     memory: '翻开两张牌，图案相同就配对成功。全部配对完成后按步数和分数结算。',
     jump: '按住蓄力，松开跳跃。落到下一个平台得分，越靠近中心越好；没落上平台就结束。',
@@ -817,14 +820,12 @@ export async function initWanbanXiaowu(options = {}) {
       try {
         writeStoredJSON(localStorage, key, entry.value, entry.writeOptions);
         clearStorageFailure(key);
-        if (key.startsWith(STORAGE_RECORDS_SHARD_PREFIX)) refreshRecordSaveStatus();
       } catch (retryError) {
         entry.error = retryError;
         entry.attempts += 1;
         lastStorageWriteError = retryError?.message || '浏览器本地存储写入失败';
         console.warn('[玩伴小屋] local storage retry failed:', key, retryError);
         warnStorageFailure(retryError);
-        if (key.startsWith(STORAGE_RECORDS_SHARD_PREFIX)) refreshRecordSaveStatus();
       }
     }, delay);
   }
@@ -2166,18 +2167,27 @@ export async function initWanbanXiaowu(options = {}) {
     return true;
   }
   function recordShardKey(game) { return STORAGE_RECORDS_SHARD_PREFIX + encodeURIComponent(String(game || '')); }
-  function recordShardKeys() {
+  function recordShardGame(key) {
+    if (!key?.startsWith(STORAGE_RECORDS_SHARD_PREFIX)) return '';
+    try { return decodeURIComponent(key.slice(STORAGE_RECORDS_SHARD_PREFIX.length)); }
+    catch (_) { return ''; }
+  }
+  function localRecordShardKeys() {
     try {
       return Array.from({ length:localStorage.length }, (_, index) => localStorage.key(index))
-        .filter(key => key && key.startsWith(STORAGE_RECORDS_SHARD_PREFIX));
+        .filter(recordShardGame);
     } catch (_) { return []; }
   }
+  function recordShardKeys() {
+    return new Set([...localRecordShardKeys(), ...Array.from(contentArchive.archived.keys()).filter(recordShardGame)]);
+  }
   function mergeRecordShards(all) {
-    recordShardKeys().forEach(key => {
-      const game = decodeURIComponent(key.slice(STORAGE_RECORDS_SHARD_PREFIX.length));
+    for (const key of recordShardKeys()) {
       const shard = loadJSON(key, null);
-      if (game && Array.isArray(shard)) all[game] = shard;
-    });
+      if (Array.isArray(shard)) {
+        Object.defineProperty(all, recordShardGame(key), { value:shard, enumerable:true, writable:true, configurable:true });
+      }
+    }
     return all;
   }
   function records() {
@@ -2201,18 +2211,22 @@ export async function initWanbanXiaowu(options = {}) {
   }
   function refreshRecordSaveStatus() {
     const status = qs('#wb-record-save-status');
-    const failed = !!(pendingRecords && Array.from(pendingRecordGames).some(game => {
-      const key = recordShardKey(game);
-      return failedStorageKeys.has(key) && Number(pendingStorageRetries.get(key)?.attempts || 0) > 0;
-    }));
+    const failed = failedRecordGames.size > 0;
+    const saving = pendingRecordGames.size > 0;
     if (status) status.textContent = failed
-      ? '游戏记录尚未写入本地，暂存在当前页面。请重试保存或导出备份；刷新或关闭网页会丢失未保存内容。'
-      : '';
-    if (status?.parentElement) status.parentElement.style.display = failed ? '' : 'none';
+      ? '游戏记录尚未写入，暂存在当前页面。请重试保存或导出备份；刷新或关闭网页会丢失未保存内容。'
+      : saving ? '正在保存游戏记录…' : '';
+    if (status?.parentElement) status.parentElement.style.display = failed || saving ? '' : 'none';
     const retry = qs('#wb-record-save-retry');
     if (retry) retry.hidden = !failed;
     const backup = qs('#wb-record-save-backup');
     if (backup) backup.hidden = !failed;
+  }
+  function completeRecordSave(game, revision) {
+    if (pendingRecordGames.get(game) !== revision) return;
+    pendingRecordGames.delete(game);
+    failedRecordGames.delete(game);
+    if (!pendingRecordGames.size) pendingRecords = null;
   }
   function flushRecordsSave() {
     if (recordsSaveTimer != null) {
@@ -2220,12 +2234,35 @@ export async function initWanbanXiaowu(options = {}) {
       recordsSaveTimer = null;
     }
     recordsSaveStartedAt = 0;
-    if (pendingRecords) {
-      if (!pendingRecordGames.size) Object.keys(pendingRecords).forEach(game => pendingRecordGames.add(game));
-      Array.from(pendingRecordGames).forEach(game => {
-        if (saveJSON(recordShardKey(game), safeArray(pendingRecords[game]))) pendingRecordGames.delete(game);
+    if (importingRecords) return;
+    for (const [game, revision] of pendingRecordGames) {
+      if (recordDatabaseWrites.has(game)) continue;
+      const key = recordShardKey(game);
+      const value = safeArray(pendingRecords[game]);
+      if (!contentArchive.archived.has(key)) {
+        try {
+          writeStoredJSON(localStorage, key, value, { atomic:true });
+          completeRecordSave(game, revision);
+          continue;
+        } catch (_) { /* Try IndexedDB without deleting the existing local copy. */ }
+      }
+      const snapshot = value.slice();
+      const write = contentArchive.write(() => ({ [key]:snapshot }), { databaseOnly:true, keepDraft:false }).then(() => {
+        completeRecordSave(game, revision);
+      }, error => {
+        const firstFailure = !failedRecordGames.size;
+        failedRecordGames.add(game);
+        console.warn('[玩伴小屋] game record save failed:', key, error);
+        if (firstFailure) toast('游戏记录暂未保存，可在设置中导出备份。');
+      }).finally(() => {
+        recordDatabaseWrites.delete(game);
+        if (!importingRecords && pendingRecordGames.has(game)) {
+          if (pendingRecordGames.get(game) !== revision) flushRecordsSave();
+          else scheduleDeferredPersistenceFlush();
+        }
+        refreshRecordSaveStatus();
       });
-      if (!pendingRecordGames.size) pendingRecords = null;
+      recordDatabaseWrites.set(game, write);
     }
     refreshRecordSaveStatus();
     return !pendingRecords;
@@ -2246,9 +2283,11 @@ export async function initWanbanXiaowu(options = {}) {
   function stageRecordsSave(v, games) {
     recordsCache = safeObject(v);
     pendingRecords = recordsCache;
-    const changedGames = Array.isArray(games) ? games : [games];
-    changedGames.filter(Boolean).forEach(game => pendingRecordGames.add(game));
-    if (!pendingRecordGames.size) Object.keys(recordsCache).forEach(game => pendingRecordGames.add(game));
+    const changedGames = (Array.isArray(games) ? games : [games]).filter(Boolean);
+    for (const game of changedGames.length ? changedGames : Object.keys(recordsCache)) {
+      pendingRecordGames.set(game, Symbol());
+    }
+    if (!pendingRecordGames.size) pendingRecords = null;
     cardScoreDisplayCache.clear();
     refreshRecordSaveStatus();
     scheduleRecordsSaveSoon();
@@ -10089,10 +10128,33 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     return plan;
   }
   async function commitImportPlan(plan) {
+    if (!Object.hasOwn(plan, STORAGE_RECORDS)) return applyImportPlan(plan);
+    importingRecords = true;
+    try {
+      await Promise.all(recordDatabaseWrites.values());
+      await contentArchive.hydrate();
+      await applyImportPlan(plan);
+    } finally {
+      importingRecords = false;
+      if (pendingRecords) scheduleRecordsSaveSoon();
+      refreshRecordSaveStatus();
+    }
+  }
+  async function applyImportPlan(plan) {
+    const replaceRecords = Object.hasOwn(plan, STORAGE_RECORDS);
     const archived = Object.fromEntries(Object.entries(plan).filter(([key]) => generatedContentKeys.has(key)));
-    const localKeys = Object.keys(plan).filter(key => !generatedContentKeys.has(key));
-    const originals = {};
-    localKeys.forEach(key => { originals[key] = localStorage.getItem(key); });
+    const localKeys = Object.keys(plan).filter(key => key !== STORAGE_RECORDS && !generatedContentKeys.has(key));
+    if (replaceRecords) {
+      const aggregate = { ...plan[STORAGE_RECORDS] };
+      // Replace each existing shard in the same commit without storing it twice.
+      for (const key of recordShardKeys()) {
+        const game = recordShardGame(key);
+        archived[key] = safeArray(aggregate[game]);
+        delete aggregate[game];
+      }
+      archived[STORAGE_RECORDS] = aggregate;
+    }
+    const originals = new Map(localKeys.map(key => [key, localStorage.getItem(key)]));
     try {
       localKeys.forEach(key => {
         pendingDataWrites.delete(key);
@@ -10104,21 +10166,18 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
         throw new Error(lastStorageWriteError);
       }
     } catch(e) {
-      Object.keys(originals).forEach(key => {
+      for (const [key, original] of originals) {
         try {
-          if (originals[key] == null) localStorage.removeItem(key);
-          else localStorage.setItem(key, originals[key]);
+          if (original == null) localStorage.removeItem(key);
+          else localStorage.setItem(key, original);
         } catch(restoreErr) {}
-      });
+      }
       const quota = e && (e.name === 'QuotaExceededError' || e.code === 22 || /quota/i.test(e.message || ''));
       throw new Error(quota ? '手机端本地存储空间不足，已放弃导入并保留原数据。' : ('写入失败，已放弃导入并保留原数据：' + (e && e.message ? e.message : e)));
     }
-    if (Object.hasOwn(plan, STORAGE_RECORDS)) {
-      recordShardKeys().forEach(key => {
-        clearStorageFailure(key);
-        try { localStorage.removeItem(key); } catch (_) {}
-      });
+    if (replaceRecords) {
       pendingRecordGames.clear();
+      failedRecordGames.clear();
       pendingRecords = null;
       recordsCache = null;
       recordsSaveStartedAt = 0;
@@ -12920,24 +12979,26 @@ function showGameRecords(game, page) {
       startCurrentGame(game);
     };
     qs('#wb-over-close', mask).onclick = () => { settlement.dismissed = true; mask.remove(); };
+    let petTarget = null;
+    try { if (petHasCurrentPet()) petTarget = Object.assign({}, petStorageTarget()); } catch (_) {}
+    const recorded = recordGameResult(game, title, scoreText, inferred, settlement.meta, true, {
+      durationCommitted:true,
+      durationMs:settlement.durationMs,
+      progressRecordId:settlement.progressRecordId,
+      playedAt:settlement.playedAt,
+      scoreText:settlement.scoreTextDisplay,
+      companion:settlement.companion,
+      roleContext:settlement.roleContext,
+      recordBroken:settlement.recordBroken,
+      petTarget,
+      petInfo:petTestInfoCache,
+    });
+    const rec = recorded.item;
+    rec.lineEvents = settlement.lineEvents;
+    saveRecords(recorded.all, game);
     clearProgress(game);
     queueGameOverSettlement(({ render }) => {
       if (g.mode === 'double' && inferred === 'ta_win' && !result) addTaWin(game);
-      let petTarget = null;
-      try { if (petHasCurrentPet()) petTarget = Object.assign({}, petStorageTarget()); } catch (_) {}
-      const recorded = recordGameResult(game, title, scoreText, inferred, settlement.meta, true, {
-        durationCommitted:true,
-        durationMs:settlement.durationMs,
-        progressRecordId:settlement.progressRecordId,
-        playedAt:settlement.playedAt,
-        scoreText:settlement.scoreTextDisplay,
-        companion:settlement.companion,
-        roleContext:settlement.roleContext,
-        recordBroken:settlement.recordBroken,
-        petTarget,
-        petInfo:petTestInfoCache,
-      });
-      const rec = recorded.item;
       const outcome = resultOutcome(inferred);
       let special = '';
       if (g.mode === 'double') {
@@ -12951,10 +13012,8 @@ function showGameRecords(game, page) {
       const theaterInfo = shouldShowTheater
         ? { special, title:special ? theaterTitleForSpecial(special) : '角色互动小剧场', condition:theaterConditionForSpecial(game, special, rec.companion), allRules:gameTheaterConditionRules(game, rec.companion) }
         : { special:'', title:'无', condition:gameOverSettings.companion && gameOverSettings.theaterEnabled ? (allowDrawTheater ? '本局未触发小剧场。普通小剧场仅有60%概率触发；特殊小剧场未命中。' : '本局为平局，当前游戏不触发平局小剧场。') : '小剧场未开启。', allRules:gameTheaterConditionRules(game, rec.companion) };
-      rec.lineEvents = settlement.lineEvents;
-      rec.theaterInfo = theaterInfo;
+      updateRecord(game, rec.id, { theaterInfo }, true);
       try { gachaAwardGame(game, outcome, theaterInfo); } catch (_) {}
-      stageRecordsSave(recorded.all, game);
       if (!gameStarted && currentGame === game) currentRoundTheaterInfo = theaterInfo;
       queuePendingGameReward(recorded.reward);
       refreshRecordSaveStatus();

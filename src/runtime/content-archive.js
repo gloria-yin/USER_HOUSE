@@ -52,12 +52,12 @@ export function createContentArchive({ openDatabase, getStorage, warn }) {
     return ready;
   }
 
-  async function persist(entries) {
+  async function persist(entries, databaseOnly) {
     const previous = new Map();
     try {
       const storage = getStorage();
       for (const [key] of entries) previous.set(key, storage.getItem(key));
-      if (entries.length === 1 && !archived.has(entries[0][0])) {
+      if (!databaseOnly && entries.length === 1 && !archived.has(entries[0][0])) {
         const [key, value] = entries[0];
         writeStoredJSON(storage, key, value, { atomic:true });
         return;
@@ -87,12 +87,12 @@ export function createContentArchive({ openDatabase, getStorage, warn }) {
     }
   }
 
-  function write(build, { keepDraft = true } = {}) {
+  function write(build, { keepDraft = true, databaseOnly = false } = {}) {
     const result = queue.then(async () => {
       await hydrate();
       const entries = Object.entries(build());
       if (!entries.length) return;
-      try { await persist(entries); }
+      try { await persist(entries, databaseOnly); }
       catch (error) {
         if (keepDraft) for (const [key, value] of entries) drafts.set(key, value);
         throw error;

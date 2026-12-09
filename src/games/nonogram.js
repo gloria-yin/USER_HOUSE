@@ -164,7 +164,8 @@ function ensureStyles(doc) {
     .wb-nono-col-clue{flex-direction:column;justify-content:flex-end;padding-bottom:3px;box-shadow:inset -1px 0 var(--wb-border)}
     .wb-nono-clue-number{display:block;flex:none;text-align:center}
     .wb-nono-actions{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;font-size:10px;color:var(--wb-muted)}
-    .wb-nono-actions .wb-btn{min-height:30px;padding:4px 10px}
+    .wb-nono-actions .wb-btn{min-height:30px;padding:4px 10px;touch-action:manipulation}
+    .wb-nono-actions .wb-btn[aria-pressed="true"]{outline:2px solid var(--wb-accent);outline-offset:2px}
     .wb-nono-row-clue.satisfied,.wb-nono-col-clue.satisfied{color:var(--wb-accent);background:color-mix(in srgb,var(--wb-gold) 22%,transparent);text-shadow:0 0 8px color-mix(in srgb,var(--wb-gold) 55%,transparent)}
     .wb-nono-cells{min-width:0;min-height:0;background:var(--wb-panel)}
     .wb-nono-cell{position:relative;min-width:0;min-height:0;border:0;border-right:1px solid color-mix(in srgb,var(--wb-border) 72%,transparent);border-bottom:1px solid color-mix(in srgb,var(--wb-border) 72%,transparent);border-radius:0;background:color-mix(in srgb,var(--wb-panel) 84%,#fff 16%);cursor:pointer;padding:0;touch-action:manipulation;transition:background .12s,transform .12s,box-shadow .12s}
@@ -174,9 +175,7 @@ function ensureStyles(doc) {
     .wb-nono-cell.filled::before{content:'';position:absolute;inset:20%;border-radius:3px;background:color-mix(in srgb,var(--wb-accent) 68%,#fff 32%);opacity:.48}
     .wb-nono-cell.locked{background:color-mix(in srgb,var(--wb-gold) 68%,var(--wb-accent) 32%)!important;box-shadow:inset 0 0 0 3px var(--wb-gold),0 0 10px color-mix(in srgb,var(--wb-gold) 72%,transparent);cursor:not-allowed;opacity:1}
     .wb-nono-cell.locked::after{content:'🔒';position:absolute;right:2px;bottom:1px;font-size:9px;line-height:1}
-    .wb-nono-cell.marked{background:color-mix(in srgb,var(--wb-panel) 78%,var(--wb-muted) 22%)}
-    .wb-nono-cell.marked::before,.wb-nono-cell.marked::after{content:'';position:absolute;left:22%;right:22%;top:48%;height:2px;background:var(--wb-muted);border-radius:2px;transform:rotate(45deg)}
-    .wb-nono-cell.marked::after{transform:rotate(-45deg)}
+    .wb-nono-cell.marked{display:grid;place-items:center;background:color-mix(in srgb,var(--wb-panel) 78%,var(--wb-text) 22%);color:var(--wb-text);font:900 clamp(14px,6cqw,32px)/1 system-ui,sans-serif}
     .wb-nono-cell:active{transform:scale(.92)}
     .wb-nono-cell:focus-visible{z-index:1;outline:3px solid var(--wb-gold);outline-offset:-3px}
     .wb-nono-cell.line-hot{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wb-gold) 70%,transparent)}
@@ -227,18 +226,21 @@ export function createNonogramGame(state, env) {
   let marks = Math.max(0, Number(saved?.marks) || 0);
   let elapsedMs = Math.max(0, Number(saved?.elapsedMs) || 0);
   let over = !!saved?.over;
+  let markMode = false;
   let destroyed = false;
   let timer = null;
   let lastTick = 0;
   root.innerHTML = '<div class="wb-nono-shell">'
     + '<div class="wb-nono-stats"><div class="wb-nono-stat"><span>分数</span><b id="wb-nono-score">0</b></div><div class="wb-nono-stat"><span>填黑</span><b id="wb-nono-filled">0/' + totalFilled + '</b></div><div class="wb-nono-stat"><span>用时</span><b id="wb-nono-time">0:00</b></div></div>'
     + '<div class="wb-nono-board"><div class="wb-nono-puzzle" style="--n:' + size + ';--runs:' + clueDepth + '"><div class="wb-nono-corner"></div><div class="wb-nono-col-clues" id="wb-nono-col-clues"></div><div class="wb-nono-row-clues" id="wb-nono-row-clues"></div><div class="wb-nono-cells" id="wb-nono-cells"></div></div></div>'
-    + '<div class="wb-nono-legend"><b><i></i>黑格</b><b class="wb-nono-mouse-only"><i class="x"></i>右键标 ×</b></div>'
-    + '<div class="wb-nono-actions"><button type="button" class="wb-btn" id="wb-nono-hint"></button></div>'
+    + '<div class="wb-nono-legend"><b id="wb-nono-mode" role="status">点格子填黑</b><b class="wb-nono-mouse-only"><i class="x"></i>右键标 ×</b></div>'
+    + '<div class="wb-nono-actions"><button type="button" class="wb-btn" id="wb-nono-mark" aria-label="× 标记" aria-pressed="false">× 标记</button><button type="button" class="wb-btn" id="wb-nono-hint"></button></div>'
     + '</div>';
 
   const q = selector => root.querySelector(selector);
   const hintButton = q('#wb-nono-hint');
+  const markButton = q('#wb-nono-mark');
+  const modeStatus = q('#wb-nono-mode');
   const cellGrid = q('#wb-nono-cells');
   q('#wb-nono-row-clues').innerHTML = rowClues.map(clue => '<div class="wb-nono-row-clue">' + clueText(clue) + '</div>').join('');
   q('#wb-nono-col-clues').innerHTML = colClues.map(clue => '<div class="wb-nono-col-clue">' + clueText(clue) + '</div>').join('');
@@ -326,12 +328,16 @@ export function createNonogramGame(state, env) {
       const locked = lockedCells.has(index);
       button.classList.toggle('filled', value === 1);
       button.classList.toggle('marked', value === 2);
+      const label = value === 2 ? '×' : '';
+      if (button.textContent !== label) button.textContent = label;
       button.classList.toggle('locked', locked);
-      button.setAttribute('aria-pressed', String(value === 1));
+      button.setAttribute('aria-pressed', String(value !== 0));
+      button.setAttribute('aria-label', '第' + (Math.floor(index / size) + 1) + '行第' + (index % size + 1) + '列，' + (value === 2 ? '已标记' : value === 1 ? '已填黑' : '空白'));
       button.disabled = locked;
     });
     hintButton.textContent = '提示（剩余' + (MAX_HINTS - lockedCells.size) + '次）';
     hintButton.disabled = over || lockedCells.size >= MAX_HINTS;
+    markButton.disabled = over || env.isPaused();
     updateScoreDisplay();
   }
 
@@ -347,6 +353,7 @@ export function createNonogramGame(state, env) {
     const details = { difficulty:difficulty.title, size, elapsedMs, filled:filledCount(), totalFilled, marks, hintsUsed:lockedCells.size, lockedCells:Array.from(lockedCells), score, completed };
     updateScoreDisplay();
     hintButton.disabled = true;
+    markButton.disabled = true;
     env.setScore(score);
     env.speak('complete');
     env.finish('数织完成', '本局分数：' + score + '分（' + difficulty.title + '），填黑' + filledCount() + '/' + totalFilled + '，用时' + formatTime(elapsedMs), null, { score, difficulty:difficulty.title, details, completed });
@@ -390,7 +397,7 @@ export function createNonogramGame(state, env) {
 
   cellGrid.addEventListener('click', event => {
     const button = event.target.closest('.wb-nono-cell');
-    if (button) handleCell(Number(button.dataset.index), 'fill');
+    if (button) handleCell(Number(button.dataset.index), markMode ? 'mark' : 'fill');
   });
   cellGrid.addEventListener('contextmenu', event => {
     const button = event.target.closest('.wb-nono-cell');
@@ -408,6 +415,14 @@ export function createNonogramGame(state, env) {
   cellGrid.addEventListener('pointerleave', () => {
     cellButtons.forEach(cell => cell.classList.remove('line-hot'));
   });
+  markButton.addEventListener('click', () => {
+    if (destroyed || over || env.isPaused()) return;
+    markMode = !markMode;
+    markButton.setAttribute('aria-pressed', String(markMode));
+    markButton.classList.toggle('primary', markMode);
+    markButton.textContent = markMode ? '× 标记中' : '× 标记';
+    modeStatus.textContent = markMode ? '点格子标 ×，再点取消' : '点格子填黑';
+  });
   hintButton.addEventListener('click', useHint);
 
   function startTimer() {
@@ -419,9 +434,13 @@ export function createNonogramGame(state, env) {
   function pause() {
     if (timer) { elapsedMs = Math.round(currentElapsed()); win.clearInterval(timer); timer = null; }
     lastTick = 0;
+    markButton.disabled = true;
     save(true);
   }
-  function resume() { startTimer(); }
+  function resume() {
+    markButton.disabled = over || env.isPaused();
+    startTimer();
+  }
   function destroy() {
     if (destroyed) return;
     pause();
