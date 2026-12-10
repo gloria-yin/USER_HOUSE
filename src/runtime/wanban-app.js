@@ -11,7 +11,11 @@ import { canSpiderDeal, spiderAutoDealState, spiderCardLayout, spiderDealColumns
 import { ROLE_DEFAULTS, isolatedRole, freshRoleSourceForCard, withRoleContext, characterCardText } from './role-context.js?v=4.3.5-role-switch';
 import { playPetFrames, transferPetFrames, queuePetAppearance } from './pet-animation.js';
 import { decodeStoredJSON, writeStoredJSON, compactLegacyStorage, clearStoredJSONCache } from './storage.js?v=4.3.5-content-6';
-import { createContentArchive } from './content-archive.js?v=2';
+import { createContentArchive } from './content-archive.js?v=6';
+import { GAME_RECORD_CONTEXT_PREFIX, isGameRecordRow, normalizeGameRecords, readGameRecordRows, addGameRecordChanges, buildRecordBackup, expandRecordBackup } from './game-record-archive.js';
+import { petCoreKey, petArchiveState, petArchiveChanges } from './pet-state-archive.js';
+import { createServerCheckpoints } from './server-checkpoints.js';
+import { shareGameSnapshots, omitRedundantPetState, omitDuplicateTrialArchives } from './archive-compaction.js';
 import { parsePetInfo, parsePetStoryLines, assertPetInfo } from './pet-info.js';
 import { petStoryMemoryText } from './pet-memory.js';
 import { parseGeneratedJson } from './generated-json.js';
@@ -116,9 +120,15 @@ export async function initWanbanXiaowu(options = {}) {
   const STORAGE_SUDOKU_STATE = SCRIPT_ID + '_sudokuState_v1';
   const STORAGE_RECORDS = SCRIPT_ID + '_records_v1';
   const STORAGE_RECORDS_SHARD_PREFIX = STORAGE_RECORDS + '__';
+  const STORAGE_ARCHIVE_UPGRADE = SCRIPT_ID + '_storageRepair_v2';
+  const BACKUP_RECORD_CONTEXTS = SCRIPT_ID + '_recordContexts';
+  const SERVER_BACKUP_SETTINGS = SCRIPT_ID + '_serverBackups';
   const STORAGE_PET_TEST = SCRIPT_ID + '_petTest_v1';
   const STORAGE_PET_FULL = SCRIPT_ID + '_petFull_v1';
   const STORAGE_PET_ACTIVE_CARETAKER = SCRIPT_ID + '_petActiveCaretaker_v1';
+  const STORAGE_PET_LAST_ROUTE = SCRIPT_ID + '_petLastRoute';
+  const STORAGE_PET_SPECIAL_ROUTE = SCRIPT_ID + '_petLastSpecialRoute';
+  const petArchiveKeys = new Set([STORAGE_PET_FULL, STORAGE_PET_TEST, STORAGE_PET_ACTIVE_CARETAKER, STORAGE_PET_LAST_ROUTE, STORAGE_PET_SPECIAL_ROUTE]);
   const STORAGE_PET_STATE_SHARD_PREFIX = SCRIPT_ID + '_petState_v1__';
   const STORAGE_WORD_GUESS_BANK = SCRIPT_ID + '_wordGuessBank_v1';
   const STORAGE_WORD_GUESS_BANK_SOURCE = SCRIPT_ID + '_wordGuessBankSource_v1';
@@ -238,7 +248,12 @@ export async function initWanbanXiaowu(options = {}) {
   let summariesCache = null;
   let roleContextsCache = null;
   let cardRolesCache = null;
-  const pendingPetStates = new Map();
+  const pendingArchiveWrites = new Map();
+  const archiveDatabaseWrites = new Map();
+  const failedArchiveKeys = new Set();
+  let storageUnloadGuard = false;
+  let importingArchiveData = false;
+  let clearingStorage = false;
   let defaultWordGuessBankCache = null;
   let theaterCache = null;
   // Game render loops read settings frequently; avoid decoding localStorage on every call.
@@ -266,13 +281,10 @@ export async function initWanbanXiaowu(options = {}) {
   let lineGenerationStatus = '当前状态：空闲';
   let lineGenerationKind = '';
   let lastStorageWriteError = '';
-  const failedStorageKeys = new Set();
-  let storageFailureWarned = false;
   let batchLineGenerationCancel = false;
   let lineGenerationFailures = {};
   let theaterGenerationFailures = {};
   let batchGenerationDebug = [];
-  const pendingStorageRetries = new Map();
   let mainSwipeAnimation = '';
   let roleContextEventsBound = false;
   let roleContextRefreshTimer = 0;
@@ -748,37 +760,30 @@ export async function initWanbanXiaowu(options = {}) {
   const contentArchive = createContentArchive({
     openDatabase:(...args) => indexedDB.open(...args),
     getStorage:() => localStorage,
+    prepareForDatabase:(key, value) => recordShardGame(key) ? shareGameSnapshots(value) : value,
     warn:error => console.warn('[玩伴小屋] 内容数据库暂不可用:', error),
   });
   const generatedContentKeys = new Set([STORAGE_ROLE_LINES, STORAGE_THEATERS, STORAGE_WORD_GUESS_BANK]);
   function loadJSON(key, fallback) {
-    if (contentArchive.archived.has(key)) return contentArchive.archived.get(key);
+    if (pendingArchiveWrites.has(key)) return pendingArchiveWrites.get(key).value ?? fallback;
+    if (contentArchive.archived.has(key)) return contentArchive.archived.get(key) ?? fallback;
     try { const v = localStorage.getItem(key); return v ? decodeStoredJSON(v) : fallback; }
     catch(e) { console.warn('[玩伴小屋] saved data read failed:', key, e); return fallback; }
   }
   const generatedContentForWrite = key => safeObject(contentArchive.drafts.get(key) ?? loadJSON(key, {}));
   async function saveGeneratedContent(build, options) {
+    if (clearingStorage) return false;
     let written;
     try {
       await contentArchive.write(() => (written = build()), options);
       if (Object.hasOwn(written, STORAGE_ROLE_LINES)) roleLinesCache = written[STORAGE_ROLE_LINES];
       if (Object.hasOwn(written, STORAGE_THEATERS)) theaterCache = written[STORAGE_THEATERS];
-      for (const key of Object.keys(written)) clearStorageFailure(key);
       return true;
     } catch (error) {
       lastStorageWriteError = (error?.message || '浏览器拒绝写入') + (options?.keepDraft === false ? '' : '。本次结果暂存于当前页面，可在设置中导出备份。');
       console.warn('[玩伴小屋] generated content save failed:', error);
       return false;
     }
-  }
-  function clearStorageFailure(key) {
-    const pending = pendingStorageRetries.get(key);
-    if (pending?.timer != null) getHostWindow().clearTimeout(pending.timer);
-    pendingStorageRetries.delete(key);
-    failedStorageKeys.delete(key);
-    if (failedStorageKeys.size) return;
-    storageFailureWarned = false;
-    lastStorageWriteError = '';
   }
   function isStorageQuotaFailure(error) {
     const message = String(error?.message || '');
@@ -795,61 +800,19 @@ export async function initWanbanXiaowu(options = {}) {
     if (isStorageUnavailableFailure(error)) return '数据暂未保存：浏览器当前无法使用本地存储，请检查隐私模式或站点存储权限。当前数据仍保留在本页面；也可先在设置中导出备份。';
     return '数据暂未保存：浏览器本地存储连续写入失败。当前数据仍保留在本页面，稍后操作时会再次尝试；如持续出现，请在设置中导出备份后再关闭页面。';
   }
-  function warnStorageFailure(error) {
-    // The first failed write gets a quiet retry. Only a confirmed failure should interrupt play.
-    if (!error && Array.from(pendingStorageRetries.values()).some(entry => entry.attempts === 0)) return;
-    if (storageFailureWarned) return;
-    storageFailureWarned = true;
-    toast(storageFailureMessage(error));
-  }
-  function scheduleStorageRetry(key, value, writeOptions, error) {
-    const previous = pendingStorageRetries.get(key);
-    const entry = previous || { attempts:0, timer:null, value:null, writeOptions:null, error:null };
-    entry.value = value;
-    entry.writeOptions = Object.assign({}, writeOptions || {});
-    entry.error = error;
-    pendingStorageRetries.set(key, entry);
-    if (entry.timer != null) return;
-    const delay = entry.attempts === 0 ? 400 : Math.min(5000, 1000 * (entry.attempts + 1));
-    entry.timer = getHostWindow().setTimeout(() => {
-      entry.timer = null;
-      if (shouldDeferPersistenceWrite(Date.now())) {
-        scheduleStorageRetry(key, entry.value, entry.writeOptions, entry.error);
-        return;
-      }
-      try {
-        writeStoredJSON(localStorage, key, entry.value, entry.writeOptions);
-        clearStorageFailure(key);
-      } catch (retryError) {
-        entry.error = retryError;
-        entry.attempts += 1;
-        lastStorageWriteError = retryError?.message || '浏览器本地存储写入失败';
-        console.warn('[玩伴小屋] local storage retry failed:', key, retryError);
-        warnStorageFailure(retryError);
-      }
-    }, delay);
-  }
-  function saveJSON(key, value, options) {
-    // A newer immediate write supersedes any older value waiting for an idle flush.
+  function saveJSON(key, value, options = {}) {
     pendingDataWrites.delete(key);
-    const writeOptions = Object.assign({}, options || {});
-    const suppressWarning = !!writeOptions.suppressWarning;
-    delete writeOptions.suppressWarning;
-    try {
-      writeStoredJSON(localStorage, key, value, writeOptions);
-      clearStorageFailure(key);
-      return true;
-    } catch(e) {
-      lastStorageWriteError = e && e.message ? e.message : '浏览器本地存储写入失败';
-      failedStorageKeys.add(key);
-      console.warn('[玩伴小屋] local storage write failed:', key, e);
-      scheduleStorageRetry(key, value, writeOptions, e);
-      if (!suppressWarning) warnStorageFailure();
-      return false;
+    if (clearingStorage) return false;
+    if (!importingArchiveData && !pendingArchiveWrites.has(key) && !contentArchive.archived.has(key)) {
+      try {
+        writeStoredJSON(localStorage, key, value, { atomic:true });
+        return true;
+      } catch (_) { /* IndexedDB has its own quota. */ }
     }
+    queueArchiveWrite(key, value, options);
+    return true;
   }
   function stageJSONSave(key, value, options) {
-    clearStorageFailure(key);
     pendingDataWrites.set(key, { value, options:Object.assign({}, options || {}) });
     scheduleDeferredPersistenceFlush();
     return true;
@@ -1670,6 +1633,34 @@ export async function initWanbanXiaowu(options = {}) {
     snapshot.roleKey = roleKeyOf(source) || role;
     return snapshot;
   }
+  async function startingRoleContext(roleName, resumeState) {
+    if (resumeState?.roleContext) return isolatedRole(resumeState.roleContext);
+    const saved = roleContextSnapshot(roleName);
+    if (!settings().companion) return saved;
+    const card = cardForRole(saved);
+    let role = card ? captureRoleContext(saved, saved.charName, card) : saved;
+    const mode = ['blue', 'bluegreen'].includes(role.worldAutoMountMode) ? role.worldAutoMountMode : '';
+    const references = safeArray(role.selectedWorldKeys);
+    const cardId = characterCardId(currentHostCharacter());
+    if (!cardId || cardId !== role.cardId || (!mode && !references.length)) return role;
+    const host = getHostWindow();
+    let timeout;
+    try {
+      const entries = await Promise.race([
+        getWorldbookEntriesByMode(mode),
+        new Promise(resolve => { timeout = host.setTimeout(() => resolve([]), 1200); }),
+      ]);
+      if (!entries.length || characterCardId(currentHostCharacter()) !== cardId) return role;
+      const key = entry => String(entry?.wbName || '') + ':' + String(entry?.uid ?? '');
+      const available = new Map(entries.map(entry => [key(entry), entry]));
+      const selected = mode ? entries : safeArray(role.selectedWorldEntries).map(entry => available.get(key(entry)) || entry);
+      role = { ...role, selectedWorldEntries:selected };
+      return role;
+    } catch (error) {
+      console.warn('[玩伴小屋] live worldbook read failed:', error);
+      return role;
+    } finally { if (timeout != null) host.clearTimeout(timeout); }
+  }
   function rolePromptConfig(roleName, baseCfg, extra) {
     const base = baseCfg || settings();
     const snapshot = roleContextSnapshot(roleName, extra);
@@ -1713,34 +1704,11 @@ export async function initWanbanXiaowu(options = {}) {
   const PERSISTENCE_INPUT_GRACE = 500;
   const PERSISTENCE_RETRY_DELAY = 120;
   function progressShardKey(game) { return STORAGE_PROGRESS_SHARD_PREFIX + String(game || ''); }
-  function progressShardKeys() {
-    try {
-      return Array.from({ length:localStorage.length }, (_, index) => localStorage.key(index))
-        .filter(key => key && key.startsWith(STORAGE_PROGRESS_SHARD_PREFIX) && key.length > STORAGE_PROGRESS_SHARD_PREFIX.length);
-    } catch (_) { return []; }
-  }
-  function removeProgressShards() {
-    progressShardKeys().forEach(key => {
-      try { localStorage.removeItem(key); } catch (_) {}
-    });
-  }
-  function pruneLegacyProgressEntry(game) {
-    const legacy = safeObject(loadJSON(STORAGE_PROGRESS, {}));
-    if (!Object.prototype.hasOwnProperty.call(legacy, game)) return true;
-    delete legacy[game];
-    try {
-      if (Object.keys(legacy).length) writeStoredJSON(localStorage, STORAGE_PROGRESS, legacy);
-      else localStorage.removeItem(STORAGE_PROGRESS);
-      return true;
-    } catch (error) {
-      // The newer shard is already durable, so failed legacy compaction is not a save failure.
-      console.warn('[玩伴小屋] legacy progress compaction deferred:', game, error);
-      return false;
-    }
-  }
+  function isProgressShardKey(key) { return key.startsWith(STORAGE_PROGRESS_SHARD_PREFIX) && key.length > STORAGE_PROGRESS_SHARD_PREFIX.length; }
+  function progressShardKeys() { return archiveKeysMatching(isProgressShardKey); }
   function progress() {
     if (!progressCache) {
-      const merged = safeObject(loadJSON(STORAGE_PROGRESS, {}));
+      const merged = { ...safeObject(loadJSON(STORAGE_PROGRESS, {})) };
       progressShardKeys().forEach(key => {
         const game = key.slice(STORAGE_PROGRESS_SHARD_PREFIX.length);
         const shard = safeObject(loadJSON(key, null));
@@ -1766,15 +1734,7 @@ export async function initWanbanXiaowu(options = {}) {
       const cached = progressReadCache.get(game);
       return cached?.deleted === true ? null : cached;
     }
-    const shard = safeObject(loadJSON(progressShardKey(game), null));
-    if (Object.keys(shard).length) {
-      progressReadCache.set(game, shard);
-      if (shard.deleted === true) return null;
-      return shard;
-    }
-    const aggregate = progressCache || safeObject(loadJSON(STORAGE_PROGRESS, {}));
-    if (!progressCache) progressCache = aggregate;
-    const entry = aggregate[game] || null;
+    const entry = progress()[game] || null;
     progressReadCache.set(game, entry);
     return entry;
   }
@@ -1807,29 +1767,11 @@ export async function initWanbanXiaowu(options = {}) {
       delete progressSaveTimers[game];
     }
     delete progressSaveStartedAt[game];
-    const staged = progressSaveCache[game];
-    const entry = buildProgressEntry(game, staged);
-    const shardKey = progressShardKey(game);
-    let savedToShard = saveJSON(shardKey, entry, { compress:false, suppressWarning:true });
-    if (!savedToShard) savedToShard = saveJSON(shardKey, entry, { suppressWarning:true });
-    let saved = savedToShard;
-    if (!saved) {
-      const legacy = safeObject(loadJSON(STORAGE_PROGRESS, {}));
-      legacy[game] = entry;
-      saved = saveJSON(STORAGE_PROGRESS, legacy, { suppressWarning:true });
-      if (saved) {
-        try { localStorage.removeItem(shardKey); } catch (_) {}
-        clearStorageFailure(shardKey);
-      }
-    }
-    if (saved) {
-      progressReadCache.set(game, entry);
-      if (progressCache) progressCache[game] = entry;
-      delete progressSaveCache[game];
-      if (savedToShard) pruneLegacyProgressEntry(game);
-    } else {
-      warnStorageFailure();
-    }
+    const entry = buildProgressEntry(game, progressSaveCache[game]);
+    progressReadCache.set(game, entry);
+    if (progressCache) progressCache[game] = entry;
+    delete progressSaveCache[game];
+    return queueArchiveWrite(progressShardKey(game), entry);
   }
   function shouldDeferPersistenceWrite(startedAt) {
     const win = getHostWindow();
@@ -1855,12 +1797,10 @@ export async function initWanbanXiaowu(options = {}) {
   function flushProgressDelete(game) {
     if (!game || !progressDeleteCache.has(game)) return;
     const tombstone = { deleted:true, savedAt:Date.now() };
-    if (saveJSON(progressShardKey(game), tombstone, { compress:false })) {
-      progressDeleteCache.delete(game);
-      progressReadCache.set(game, tombstone);
-      if (progressCache) delete progressCache[game];
-      pruneLegacyProgressEntry(game);
-    }
+    progressDeleteCache.delete(game);
+    progressReadCache.set(game, tombstone);
+    if (progressCache) delete progressCache[game];
+    return queueArchiveWrite(progressShardKey(game), tombstone);
   }
   function cancelDeferredPersistenceFlush() {
     if (deferredPersistenceHandle == null) return;
@@ -1908,6 +1848,7 @@ export async function initWanbanXiaowu(options = {}) {
     doc.addEventListener('scroll', markInput, { capture:true, passive:true });
   }
   function flushAllProgressSaves(forcePendingUiWork) {
+    if (clearingStorage) return;
     if (forcePendingUiWork) {
       flushPendingGameOverSettlements();
       flushPendingGameRewards();
@@ -1916,11 +1857,11 @@ export async function initWanbanXiaowu(options = {}) {
     Array.from(progressDeleteCache).forEach(flushProgressDelete);
     Object.keys(progressSaveCache).forEach(flushProgressSave);
     flushRecordsSave();
-    flushPetStateSaves();
-    // Idle flushes serialize at most one potentially large role store per task. Page hide/export
-    // still force every pending value so navigation cannot lose the latest configuration.
+    flushArchiveWrites();
+    // Idle flushes serialize at most one potentially large role store per task.
+    // Page hide and export start all pending writes immediately.
     flushPendingDataWrites(forcePendingUiWork ? Infinity : 1);
-    persistenceRetryNeeded = !!(Object.keys(progressSaveCache).length || progressDeleteCache.size || pendingRecords || pendingPetStates.size);
+    persistenceRetryNeeded = !!(Object.keys(progressSaveCache).length || progressDeleteCache.size || pendingRecords || pendingArchiveWrites.size);
     persistenceRetryDelay = persistenceRetryNeeded ? Math.min(30000, persistenceRetryDelay ? persistenceRetryDelay * 2 : 5000) : 0;
     if (persistenceRetryNeeded || pendingDataWrites.size) scheduleDeferredPersistenceFlush(!persistenceRetryNeeded && pendingDataWrites.size > 0);
   }
@@ -2037,17 +1978,6 @@ export async function initWanbanXiaowu(options = {}) {
     progressDeleteCache.add(game);
     scheduleDeferredPersistenceFlush();
   }
-  function consolidateProgressShards() {
-    const shardKeys = progressShardKeys();
-    if (!shardKeys.length || Object.keys(progressSaveCache).length || progressDeleteCache.size) return false;
-    const merged = Object.assign({}, progress());
-    if (!saveJSON(STORAGE_PROGRESS, merged)) return false;
-    shardKeys.forEach(key => {
-      try { localStorage.removeItem(key); } catch (_) {}
-    });
-    progressCache = merged;
-    return true;
-  }
   function wordGuessBank(roleName) {
     const raw = loadJSON(STORAGE_WORD_GUESS_BANK, []);
     if (Array.isArray(raw)) return raw;
@@ -2056,6 +1986,9 @@ export async function initWanbanXiaowu(options = {}) {
     return Array.isArray(arr) ? arr : [];
   }
   function wordGuessBankSource() {
+    if (pendingArchiveWrites.has(STORAGE_WORD_GUESS_BANK_SOURCE) || contentArchive.archived.has(STORAGE_WORD_GUESS_BANK_SOURCE)) {
+      return loadJSON(STORAGE_WORD_GUESS_BANK_SOURCE, 'role') === 'default' ? 'default' : 'role';
+    }
     try {
       const value = localStorage.getItem(STORAGE_WORD_GUESS_BANK_SOURCE);
       return value === 'default' || value === '"default"' ? 'default' : 'role';
@@ -2172,12 +2105,8 @@ export async function initWanbanXiaowu(options = {}) {
     try { return decodeURIComponent(key.slice(STORAGE_RECORDS_SHARD_PREFIX.length)); }
     catch (_) { return ''; }
   }
-  function localRecordShardKeys() {
-    try {
-      return Array.from({ length:localStorage.length }, (_, index) => localStorage.key(index))
-        .filter(recordShardGame);
-    } catch (_) { return []; }
-  }
+  const committedRecordGames = new Map();
+  function localRecordShardKeys() { return localKeysMatching(recordShardGame); }
   function recordShardKeys() {
     return new Set([...localRecordShardKeys(), ...Array.from(contentArchive.archived.keys()).filter(recordShardGame)]);
   }
@@ -2191,32 +2120,36 @@ export async function initWanbanXiaowu(options = {}) {
     return all;
   }
   function records() {
-    const all = safeObject(pendingRecords || recordsCache || mergeRecordShards(safeObject(loadJSON(STORAGE_RECORDS, {}))));
-    recordsCache = all;
-    let changed = false;
-    Object.keys(all).forEach(game => {
-      if (!Array.isArray(all[game])) { all[game] = []; changed = true; return; }
-      all[game] = all[game].filter(record => {
-        if (record && typeof record === 'object' && !Array.isArray(record)) return true;
-        changed = true;
-        return false;
-      });
-      all[game].forEach((r, i) => {
-        if (!r.id) { r.id = 'rec_legacy_' + game + '_' + (r.savedAt || Date.now()) + '_' + i; changed = true; }
-        if (r.log == null) { r.log = ''; changed = true; }
-      });
-    });
-    if (changed) saveRecords(all, Object.keys(all));
-    return all;
+    if (pendingRecords || recordsCache) return pendingRecords || recordsCache;
+    const legacy = () => mergeRecordShards({ ...safeObject(loadJSON(STORAGE_RECORDS, {})) });
+    const loaded = contentArchive.archived.get(STORAGE_ARCHIVE_UPGRADE)
+      ? readGameRecordRows(contentArchive.archived, row => ((legacy()[row.game] || []).find(record => record?.id === row.data.id)?.roleContext))
+      : legacy();
+    recordsCache = Object.fromEntries(Object.entries(loaded).map(([game, history]) => [game, normalizeGameRecords(game, safeArray(history))]));
+    committedRecordGames.clear();
+    for (const [game, history] of Object.entries(recordsCache)) committedRecordGames.set(game, history.slice());
+    return recordsCache;
+  }
+  function guardFailedStorageOnUnload(event) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+  function syncStorageUnloadGuard() {
+    const needed = failedRecordGames.size > 0 || failedArchiveKeys.size > 0;
+    if (storageUnloadGuard === needed) return;
+    storageUnloadGuard = needed;
+    const view = getHostWindow();
+    if (needed) view.addEventListener('beforeunload', guardFailedStorageOnUnload);
+    else view.removeEventListener('beforeunload', guardFailedStorageOnUnload);
   }
   function refreshRecordSaveStatus() {
+    syncStorageUnloadGuard();
     const status = qs('#wb-record-save-status');
     const failed = failedRecordGames.size > 0;
-    const saving = pendingRecordGames.size > 0;
     if (status) status.textContent = failed
       ? '游戏记录尚未写入，暂存在当前页面。请重试保存或导出备份；刷新或关闭网页会丢失未保存内容。'
-      : saving ? '正在保存游戏记录…' : '';
-    if (status?.parentElement) status.parentElement.style.display = failed || saving ? '' : 'none';
+      : '';
+    if (status?.parentElement) status.parentElement.style.display = failed ? '' : 'none';
     const retry = qs('#wb-record-save-retry');
     if (retry) retry.hidden = !failed;
     const backup = qs('#wb-record-save-backup');
@@ -2227,6 +2160,7 @@ export async function initWanbanXiaowu(options = {}) {
     pendingRecordGames.delete(game);
     failedRecordGames.delete(game);
     if (!pendingRecordGames.size) pendingRecords = null;
+    scheduleServerBackup();
   }
   function flushRecordsSave() {
     if (recordsSaveTimer != null) {
@@ -2234,20 +2168,20 @@ export async function initWanbanXiaowu(options = {}) {
       recordsSaveTimer = null;
     }
     recordsSaveStartedAt = 0;
-    if (importingRecords) return;
+    if (importingRecords || clearingStorage) return;
     for (const [game, revision] of pendingRecordGames) {
       if (recordDatabaseWrites.has(game)) continue;
       const key = recordShardKey(game);
       const value = safeArray(pendingRecords[game]);
-      if (!contentArchive.archived.has(key)) {
-        try {
-          writeStoredJSON(localStorage, key, value, { atomic:true });
-          completeRecordSave(game, revision);
-          continue;
-        } catch (_) { /* Try IndexedDB without deleting the existing local copy. */ }
-      }
       const snapshot = value.slice();
-      const write = contentArchive.write(() => ({ [key]:snapshot }), { databaseOnly:true, keepDraft:false }).then(() => {
+      const splitRecords = contentArchive.archived.get(STORAGE_ARCHIVE_UPGRADE) === true;
+      const write = contentArchive.write(() => {
+        if (!splitRecords) throw new Error('旧存档整理尚未完成，暂缓写入游戏记录');
+        const changes = new Map();
+        addGameRecordChanges(contentArchive.archived, changes, game, committedRecordGames.get(game) || [], snapshot);
+        return changes;
+      }, { databaseOnly:splitRecords, preferDatabase:true, keepDraft:false, requireReadable:true, immutablePrefix:GAME_RECORD_CONTEXT_PREFIX, guard:splitRecords ? isGameRecordRow : undefined }).then(() => {
+        committedRecordGames.set(game, snapshot);
         completeRecordSave(game, revision);
       }, error => {
         const firstFailure = !failedRecordGames.size;
@@ -2554,9 +2488,9 @@ export async function initWanbanXiaowu(options = {}) {
     const all = records(); const g = GAME_META[game] || { name: game, mode: 'single' }; const result = explicitResult || inferResult(game, title, scoreText);
     const id = snap.progressRecordId || currentRoundProgressRecordId || ('rec_' + Date.now() + '_' + Math.random().toString(36).slice(2,6));
     const existing = (all[game] || []).find(record => record.id === id);
-    const item = { id, playedAt:existing?.playedAt || snap.playedAt || new Date().toLocaleString(), savedAt:Date.now(), durationMs:Number.isFinite(snap.durationMs) ? snap.durationMs : currentGameDurationMs(), game:g.name, result, scoreText:snap.scoreText || displayCharTextForGame(scoreText || '', game), companion:snap.companion || displayCharNameForGame(game), details:meta && meta.details ? meta.details : null, log:existing?.log || '', roleContext:snap.roleContext || currentRoundRoleContext || null };
+    const item = { ...existing, id, playedAt:existing?.playedAt || snap.playedAt || new Date().toLocaleString(), savedAt:Date.now(), durationMs:Number.isFinite(snap.durationMs) ? snap.durationMs : currentGameDurationMs(), game:g.name, result, scoreText:snap.scoreText || displayCharTextForGame(scoreText || '', game), companion:snap.companion || displayCharNameForGame(game), details:meta && meta.details ? meta.details : null, log:existing?.log || '', roleContext:snap.roleContext || currentRoundRoleContext || null };
     if (!all[game]) all[game] = [];
-    all[game] = [item].concat(all[game].filter(record => record.id !== id)).slice(0, 100);
+    all[game] = [item].concat(all[game].filter(record => record.id !== id));
     if (!deferSave) saveRecords(all, game);
     if (!snapshot) currentRoundProgressRecordId = '';
     const reward = () => {
@@ -2598,6 +2532,7 @@ export async function initWanbanXiaowu(options = {}) {
       pipesPassed:Number(state.details?.pipesPassed ?? state.score ?? 0),
     });
     const item = {
+      ...existing,
       id,
       playedAt:existing?.playedAt || new Date().toLocaleString(),
       savedAt:Date.now(),
@@ -2612,7 +2547,7 @@ export async function initWanbanXiaowu(options = {}) {
       roleContext:currentRoundRoleContext || null,
     };
     if (!all[game]) all[game] = [];
-    all[game] = [item].concat(all[game].filter(record => record.id !== id)).slice(0, 100);
+    all[game] = [item].concat(all[game].filter(record => record.id !== id));
     if (deferWrite) {
       stageRecordsSave(all, game);
     } else saveRecords(all, game);
@@ -4283,9 +4218,8 @@ export async function initWanbanXiaowu(options = {}) {
     petGenerationLeaveGuard(onLeave);
     return true;
   }
-  let petFullActiveCaretakerId = String(loadJSON(STORAGE_PET_ACTIVE_CARETAKER, '') || '');
-  let petRuntimeMode = loadJSON(SCRIPT_ID + '_petLastRoute', '') === 'test' ? 'test'
-    : (safeObject(loadJSON(STORAGE_PET_FULL, {})).caretakers?.length ? 'full' : 'test');
+  let petFullActiveCaretakerId = '';
+  let petRuntimeMode = 'test';
   const PET_SPECIAL_CHAR_NAME = '沈栖白';
   const PET_SPECIAL_CHAR_AVATAR = PET_ASSET_BASE + 'scene/shenqibai.png';
   let petShenPortraitSelection = null;
@@ -4351,112 +4285,143 @@ export async function initWanbanXiaowu(options = {}) {
     const id = t.mode === 'test' ? ('test_' + (t.journeyId || '')) : ('full_' + (t.caretakerId || '') + '_' + (t.petId || ''));
     return STORAGE_PET_STATE_SHARD_PREFIX + encodeURIComponent(id);
   }
+  function readPetShard(key, cache) {
+    if (pendingArchiveWrites.has(key) || contentArchive.archived.has(key)) return loadJSON(key, null);
+    if (!cache.has(key)) cache.set(key, loadJSON(key, null));
+    return cache.get(key);
+  }
+  const materializedPetStates = new WeakMap();
   function readPetStateShard(target) {
     const key = petStateShardKey(target);
-    if (petStateShardCache.has(key)) return petStateShardCache.get(key);
-    const raw = loadJSON(key, null);
-    petStateShardCache.set(key, raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null);
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
-  }
-  function writePetStateShard(target, state) {
-    const key = petStateShardKey(target);
-    const saved = saveJSON(key, state, { compress:false, suppressWarning:true })
-      || saveJSON(key, state, { suppressWarning:true });
-    if (!saved) {
-      warnStorageFailure();
-      return false;
+    if (pendingArchiveWrites.has(key)) return loadJSON(key, null);
+    const archive = contentArchive.archived;
+    const core = archive.get(petCoreKey(key));
+    if (core === null) return null;
+    if (core) {
+      try {
+        if (!materializedPetStates.has(core)) materializedPetStates.set(core, petArchiveState(archive, key));
+        return materializedPetStates.get(core);
+      } catch (error) {
+        console.warn('[玩伴小屋] 宠物分片读取失败:', error);
+      }
     }
-    petStateShardCache.set(key, state);
-    return true;
-  }
-  function clearPetStateShard(target) {
-    const key = petStateShardKey(target);
-    petStateShardCache.delete(key);
-    try { localStorage.removeItem(key); } catch (_) {}
-  }
-  function petStateShardKeys() {
-    try {
-      return Array.from({ length:localStorage.length }, (_, index) => localStorage.key(index))
-        .filter(key => key && key.startsWith(STORAGE_PET_STATE_SHARD_PREFIX));
-    } catch (_) { return []; }
-  }
-  function removePetStateShards(mode) {
-    const modePrefix = mode ? STORAGE_PET_STATE_SHARD_PREFIX + encodeURIComponent(mode + '_') : '';
-    const keys = petStateShardKeys().filter(key => !modePrefix || key.startsWith(modePrefix));
-    keys.forEach(key => { try { localStorage.removeItem(key); } catch (_) {} });
-    if (!modePrefix) {
-      petStateShardCache.clear();
-      petStoryCursorCache.clear();
-      return;
-    }
-    for (const key of petStateShardCache.keys()) if (key.startsWith(modePrefix)) petStateShardCache.delete(key);
-    for (const key of petStoryCursorCache.keys()) if (key.startsWith(modePrefix)) petStoryCursorCache.delete(key);
+    return readPetShard(key, petStateShardCache);
   }
   function petStoryCursorKey(target) { return petStateShardKey(target) + '__story'; }
-  function readPetStoryCursor(target) {
-    const key = petStoryCursorKey(target);
-    if (petStoryCursorCache.has(key)) return petStoryCursorCache.get(key);
-    const value = loadJSON(key, null);
-    petStoryCursorCache.set(key, value && typeof value === 'object' && !Array.isArray(value) ? value : null);
-    return petStoryCursorCache.get(key);
-  }
-  function clearPetStoryCursor(target) {
-    const key = petStoryCursorKey(target);
-    petStoryCursorCache.delete(key);
-    try { localStorage.removeItem(key); } catch (_) {}
-  }
-  function applyPetStoryCursor(state, target) {
-    const cursor = readPetStoryCursor(target);
-    return cursor ? Object.assign(state, { activeStory:cursor.activeStory || null, suspendedStory:cursor.suspendedStory || null }) : state;
+  function applyPetStoryCursor(state, target, stateSavedAt) {
+    const cursor = readPetShard(petStoryCursorKey(target), petStoryCursorCache);
+    return cursor && Number(cursor.savedAt || 0) >= Number(stateSavedAt || 0)
+      ? Object.assign(state, { activeStory:cursor.activeStory || null, suspendedStory:cursor.suspendedStory || null }) : state;
   }
   function savePetStoryPosition(state) {
     const target = petStorageTarget();
-    const key = JSON.stringify(target);
-    const saved = Object.assign({}, state, {
-      activeStory:state?.activeStory ? Object.assign({}, state.activeStory) : null,
-      suspendedStory:state?.suspendedStory ? Object.assign({}, state.suspendedStory) : null,
+    const savedAt = Math.max(Date.now(), Number(readPetStateShard(target)?.savedAt || 0) + 1);
+    return queueArchiveWrite(petStoryCursorKey(target), {
+      savedAt, activeStory:state.activeStory, suspendedStory:state.suspendedStory,
     });
-    const cursor = { savedAt:Date.now(), activeStory:saved.activeStory || null, suspendedStory:saved.suspendedStory || null };
-    if (!saveJSON(petStoryCursorKey(target), cursor, { compress:false })) {
-      pendingPetStates.set(key, { target, state:saved });
-      toast('剧情位置暂存在当前页面，请重试保存或导出备份后再关闭网页。');
+  }
+  function localKeysMatching(matches) {
+    try {
+      return Array.from({ length:localStorage.length }, (_, index) => localStorage.key(index)).filter(key => key && matches(key));
+    } catch (_) { return []; }
+  }
+  function archiveKeysMatching(matches) {
+    return new Set([...localKeysMatching(matches), ...Array.from(contentArchive.archived.keys()).filter(matches), ...Array.from(pendingArchiveWrites.keys()).filter(matches)]);
+  }
+  function isPetArchiveKey(key) { return petArchiveKeys.has(key) || key.startsWith(STORAGE_PET_STATE_SHARD_PREFIX); }
+  function petStateShardKeys(mode) {
+    const prefix = STORAGE_PET_STATE_SHARD_PREFIX + encodeURIComponent(mode + '_');
+    return archiveKeysMatching(key => key.startsWith(prefix));
+  }
+  function clearPetTarget(target) {
+    queueArchiveWrite(petStateShardKey(target), null);
+    queueArchiveWrite(petStoryCursorKey(target), null);
+  }
+  function refreshPetSaveStatus() {
+    syncStorageUnloadGuard();
+    const notice = qs('#wb-pet-save-notice');
+    if (!notice) return;
+    const failed = Array.from(failedArchiveKeys).some(isPetArchiveKey);
+    notice.hidden = !failed;
+    qs('[role="status"]', notice).textContent = failed
+      ? '宠物进度暂存在当前页面。请重试保存或导出备份，避免刷新或关闭网页时丢失进度。'
+      : '';
+    qs('#wb-pet-save-retry', notice).hidden = !failed;
+    qs('#wb-pet-save-backup', notice).hidden = !failed;
+  }
+  function queueArchiveWrite(key, value, { suppressWarning = false } = {}) {
+    if (clearingStorage) return Promise.resolve(false);
+    if (typeof value === 'string' && !pendingArchiveWrites.has(key) && loadJSON(key, null) === value) return Promise.resolve(true);
+    pendingArchiveWrites.set(key, { value, suppressWarning });
+    petStateShardCache.delete(key);
+    petStoryCursorCache.delete(key);
+    refreshPetSaveStatus();
+    return flushArchiveWrite(key);
+  }
+  function flushArchiveWrite(key) {
+    const active = archiveDatabaseWrites.get(key);
+    if (active) return active;
+    if (clearingStorage || importingArchiveData || !pendingArchiveWrites.has(key)) return Promise.resolve(!pendingArchiveWrites.has(key));
+    let snapshot;
+    const usePetParts = key.startsWith(STORAGE_PET_STATE_SHARD_PREFIX) && !key.endsWith('__story')
+      && contentArchive.archived.get(STORAGE_ARCHIVE_UPGRADE) === true;
+    const write = contentArchive.write(() => {
+      snapshot = pendingArchiveWrites.get(key);
+      if (isPetArchiveKey(key) && !contentArchive.archived.get(STORAGE_ARCHIVE_UPGRADE)) {
+        throw new Error('旧存档整理尚未完成，暂缓写入宠物进度');
+      }
+      return usePetParts ? petArchiveChanges(contentArchive.archived, key, snapshot.value) : { [key]:snapshot.value };
+    }, { databaseOnly:usePetParts, preferDatabase:true, keepDraft:false, requireReadable:true, guard:usePetParts ? partKey => partKey === petCoreKey(key) : undefined }).then(() => {
+      if (pendingArchiveWrites.get(key) === snapshot) pendingArchiveWrites.delete(key);
+      failedArchiveKeys.delete(key);
+      if (isPetArchiveKey(key) || isProgressShardKey(key)) scheduleServerBackup();
+      return true;
+    }, error => {
+      const firstFailure = !failedArchiveKeys.size;
+      failedArchiveKeys.add(key);
+      console.warn('[玩伴小屋] archive save failed:', key, error);
+      if (firstFailure && !snapshot?.suppressWarning) toast(storageFailureMessage(error));
       return false;
-    }
-    petStoryCursorCache.set(petStoryCursorKey(target), cursor);
-    const pending = pendingPetStates.get(key);
-    if (pending) {
-      pendingPetStates.set(key, {
-        target:pending.target,
-        state:Object.assign({}, pending.state, {
-          activeStory:saved.activeStory,
-          suspendedStory:saved.suspendedStory,
-        }),
-      });
-    }
-    return true;
+    }).then(saved => {
+      archiveDatabaseWrites.delete(key);
+      refreshPetSaveStatus();
+      if (!clearingStorage && !importingArchiveData && pendingArchiveWrites.has(key)) {
+        if (pendingArchiveWrites.get(key) !== snapshot) return flushArchiveWrite(key);
+        scheduleDeferredPersistenceFlush();
+      }
+      return saved;
+    });
+    archiveDatabaseWrites.set(key, write);
+    return write;
+  }
+  function flushArchiveWrites() {
+    return Promise.all(Array.from(pendingArchiveWrites.keys(), flushArchiveWrite));
   }
   function petFullData() {
     if (!petFullDataCache) petFullDataCache = Object.assign(defaultPetFullData(), safeObject(loadJSON(STORAGE_PET_FULL, {})));
     const data = Object.assign(defaultPetFullData(), petFullDataCache);
     data.caretakers = Array.isArray(data.caretakers) ? data.caretakers.filter(c => c && typeof c === 'object' && c.id) : [];
-    data.caretakers.forEach(c => { c.pets = Array.isArray(c.pets) ? c.pets.filter(p => p && typeof p === 'object' && p.id).map(p => {
+    data.caretakers = data.caretakers.map(c => ({ ...c, pets:safeArray(c.pets).filter(p => p && typeof p === 'object' && p.id).map(p => {
       const target = { mode:'full', caretakerId:c.id, petId:p.id };
       const shard = readPetStateShard(target);
       const merged = shard && Number(shard.savedAt || 0) >= Number(p.stateSavedAt || 0)
-        ? Object.assign({}, p, { state:shard.state || p.state, stateSavedAt:Number(shard.savedAt || Date.now()) }) : p;
-      merged.state = applyPetStoryCursor(Object.assign({}, merged.state || {}), target);
+        ? Object.assign({}, p, { state:shard.state || p.state, stateSavedAt:Number(shard.savedAt || 0) }) : { ...p };
+      merged.state = applyPetStoryCursor(Object.assign({}, merged.state || {}), target, merged.stateSavedAt);
       return merged;
-    }) : []; });
+    }) }));
     return data;
   }
   function savePetFullData(data) {
-    const next = Object.assign(defaultPetFullData(), data || {});
-    // Keep the current journey usable even when the browser refuses a write.
-    // The next save/retry can persist this in-memory snapshot later.
-    const saved = saveJSON(STORAGE_PET_FULL, next, { suppressWarning:true });
+    const next = { ...data, caretakers:data.caretakers.map(caretaker => ({
+      ...caretaker,
+      pets:caretaker.pets.map(pet => {
+        const target = { mode:'full', caretakerId:caretaker.id, petId:pet.id };
+        if (pendingArchiveWrites.has(petStateShardKey(target))) return pet;
+        return omitRedundantPetState(pet, readPetStateShard(target));
+      }),
+    })) };
     petFullDataCache = next;
-    if (!saved) { warnStorageFailure(); return false; }
-    return true;
+    return queueArchiveWrite(STORAGE_PET_FULL, next);
   }
   function petFullActiveCaretaker(data) {
     if (petRuntimeMode === 'test') return null;
@@ -4481,29 +4446,23 @@ export async function initWanbanXiaowu(options = {}) {
     if (!data.caretakers.some(c => c.id === caretakerId)) throw new Error('饲养员档案不存在，请重新选择角色');
     petRuntimeMode = 'full';
     petFullActiveCaretakerId = caretakerId;
-    saveJSON(STORAGE_PET_ACTIVE_CARETAKER, caretakerId, { compress:false });
+    queueArchiveWrite(STORAGE_PET_ACTIVE_CARETAKER, caretakerId);
     clearPetTimers();
     qsa('#wb-pet-hatch-mask, #wb-pet-route-choice, #wb-pet-story-prompt').forEach(mask => mask.remove());
-    saveJSON(SCRIPT_ID + '_petLastRoute', 'full');
-    if (petCaretakerIsShen(data.caretakers.find(c => c.id === caretakerId))) saveJSON(SCRIPT_ID + '_petLastSpecialRoute', 'full');
+    queueArchiveWrite(STORAGE_PET_LAST_ROUTE, 'full');
+    if (petCaretakerIsShen(data.caretakers.find(c => c.id === caretakerId))) queueArchiveWrite(STORAGE_PET_SPECIAL_ROUTE, 'full');
     petTestInfoCache = null;
     petTestInfoLoading = null;
   }
   function withPetTrialActive() {
-    saveJSON(SCRIPT_ID + '_petLastRoute', 'test');
-    saveJSON(SCRIPT_ID + '_petLastSpecialRoute', 'test');
+    queueArchiveWrite(STORAGE_PET_LAST_ROUTE, 'test');
+    queueArchiveWrite(STORAGE_PET_SPECIAL_ROUTE, 'test');
     petRuntimeMode = 'test';
     petFullActiveCaretakerId = '';
     clearPetTimers();
     qsa('#wb-pet-hatch-mask, #wb-pet-route-choice, #wb-pet-story-prompt').forEach(mask => mask.remove());
     petTestInfoCache = null;
     petTestInfoLoading = null;
-  }
-  function savePetFullActivePetState(state) {
-    const target = petStorageTarget();
-    if (!target.caretakerId || !target.petId) return false;
-    try { updatePetTargetState(target, () => state); return true; }
-    catch (_) { return false; }
   }
   function petStorageTarget() {
     if (petRuntimeMode === 'test') return petTrialStorageTarget();
@@ -4518,52 +4477,26 @@ export async function initWanbanXiaowu(options = {}) {
   function petTargetIsCurrent(target) {
     return JSON.stringify(target) === JSON.stringify(petStorageTarget());
   }
-  function flushPetStateSaves() {
-    for (const { target, state } of Array.from(pendingPetStates.values())) {
-      try { updatePetTargetState(target, () => state); }
-      catch (error) { console.warn('[玩伴小屋] pet state still pending:', error); }
-    }
-  }
   function updatePetTargetState(target, update) {
-    const key = JSON.stringify(target);
-    const pending = pendingPetStates.get(key)?.state;
-    const prepare = stored => {
-      const updated = update(Object.assign(defaultPetTestState(), pending || stored || {}));
-      return Object.assign(defaultPetTestState(), updated || {});
-    };
-    const rememberFailedState = state => {
-      pendingPetStates.set(key, { target, state:JSON.parse(JSON.stringify(state)) });
-    };
+    const shard = readPetStateShard(target);
+    let stored;
+    let profileSavedAt = 0;
+    let trialBase;
     if (target.mode === 'test') {
-      const base = petTrialDataCache || (petTrialDataCache = safeObject(loadJSON(STORAGE_PET_TEST, {})));
-      const shard = readPetStateShard(target);
-      const state = applyPetStoryCursor(Object.assign(defaultPetTestState(), base, shard?.state || {}), target);
-      if ((state.journeyId || '') !== target.journeyId) { pendingPetStates.delete(key); throw new Error('原宠物旅程已更换，无法保存到新宠物'); }
-      const next = prepare(state);
-      if (!writePetStateShard(target, { savedAt:Date.now(), state:next })) {
-        rememberFailedState(next);
-        throw new Error('宠物记录保存失败：' + lastStorageWriteError);
-      }
-      petTrialDataCache = Object.assign({}, base, next);
-      clearPetStoryCursor(target);
-      pendingPetStates.delete(key);
-      return;
+      trialBase = petTrialDataCache || (petTrialDataCache = safeObject(loadJSON(STORAGE_PET_TEST, {})));
+      if ((trialBase.journeyId || '') !== target.journeyId) throw new Error('原宠物旅程已更换，无法保存到新宠物');
+      stored = applyPetStoryCursor(Object.assign(defaultPetTestState(), trialBase, shard?.state || {}), target, shard?.savedAt);
+    } else {
+      const data = petFullData();
+      const pet = data.caretakers.find(c => c.id === target.caretakerId)?.pets.find(p => p.id === target.petId);
+      if (!pet) throw new Error('原宠物档案已不存在，无法保存记录');
+      stored = Object.assign(defaultPetTestState(), pet.state);
+      profileSavedAt = Number(pet.stateSavedAt || 0);
     }
-    const data = petFullData();
-    const caretaker = data.caretakers.find(c => c.id === target.caretakerId);
-    const pet = caretaker?.pets.find(p => p.id === target.petId);
-    if (!pet) { pendingPetStates.delete(key); throw new Error('原宠物档案已不存在，无法保存记录'); }
-    pet.state = prepare(applyPetStoryCursor(Object.assign({}, pet.state, readPetStateShard(target)?.state || {}), target));
-    if (pet.state.ended) pet.endedAt = pet.endedAt || pet.state.endedAt || Date.now();
-    const savedAt = Date.now();
-    if (!writePetStateShard(target, { savedAt, state:pet.state })) {
-      rememberFailedState(pet.state);
-      throw new Error('宠物记录保存失败：' + lastStorageWriteError);
-    }
-    pet.stateSavedAt = savedAt;
-    petFullDataCache = data;
-    clearPetStoryCursor(target);
-    pendingPetStates.delete(key);
+    const next = Object.assign(defaultPetTestState(), update(stored) || {});
+    const cursor = readPetShard(petStoryCursorKey(target), petStoryCursorCache);
+    const savedAt = Math.max(Date.now(), Number(cursor?.savedAt || 0) + 1, Number(shard?.savedAt || 0) + 1, profileSavedAt + 1);
+    return queueArchiveWrite(petStateShardKey(target), { savedAt, state:omitDuplicateTrialArchives(next, trialBase) });
   }
   function petFullCaretakerById(id) { return (petFullData().caretakers || []).find(c => c.id === id) || null; }
   function petFullPetCompleted(pet) {
@@ -4951,7 +4884,7 @@ export async function initWanbanXiaowu(options = {}) {
     withPetFullActive(c.id);
     return pet;
   }
-  function petFullRemoveActivePet(caretakerId) {
+  async function petFullRemoveActivePet(caretakerId) {
     const data = petFullData();
     const c = data.caretakers.find(x => x.id === caretakerId);
     if (!c) return false;
@@ -4963,10 +4896,7 @@ export async function initWanbanXiaowu(options = {}) {
     c.activePetId = '';
     c.activePetCleared = true;
     data.activeCaretakerId = c.id;
-    savePetFullData(data);
-    clearPetStateShard(removedTarget);
-    clearPetStoryCursor(removedTarget);
-    pendingPetStates.delete(JSON.stringify(removedTarget));
+    if (await savePetFullData(data)) clearPetTarget(removedTarget);
     withPetFullActive(c.id);
     petTestInfoCache = null;
     petTestInfoLoading = null;
@@ -5045,20 +4975,15 @@ export async function initWanbanXiaowu(options = {}) {
     };
   }
   function petTestState() {
-    const pending = pendingPetStates.get(JSON.stringify(petStorageTarget()));
-    if (pending) return JSON.parse(JSON.stringify(pending.state));
     const activeFullPet = petFullActivePet();
     if (activeFullPet) return Object.assign(defaultPetTestState(), safeObject(activeFullPet.state || {}));
     if (petRuntimeMode === 'full') return defaultPetTestState();
-    const base = petTrialDataCache || (petTrialDataCache = safeObject(loadJSON(STORAGE_PET_TEST, {})));
-    const shard = readPetStateShard(petTrialStorageTarget());
-    return applyPetStoryCursor(Object.assign(defaultPetTestState(), base, shard?.state || {}), petTrialStorageTarget());
+    return petTrialState();
   }
   function petTrialState() {
-    const pending = pendingPetStates.get(JSON.stringify(petTrialStorageTarget()));
-    const base = petTrialDataCache || (petTrialDataCache = safeObject(loadJSON(STORAGE_PET_TEST, {})));
-    const shard = readPetStateShard(petTrialStorageTarget());
-    return applyPetStoryCursor(Object.assign(defaultPetTestState(), base, shard?.state || {}, pending ? JSON.parse(JSON.stringify(pending.state)) : {}), petTrialStorageTarget());
+    const target = petTrialStorageTarget();
+    const shard = readPetStateShard(target);
+    return applyPetStoryCursor(Object.assign(defaultPetTestState(), petTrialDataCache, shard?.state || {}), target, shard?.savedAt);
   }
   function petTrialHasSavedPet() {
     const raw = petTrialState();
@@ -5071,7 +4996,7 @@ export async function initWanbanXiaowu(options = {}) {
   function savePetTestState(state) {
     if (petRuntimeMode === 'full' && !petFullIsActive()) throw new Error('当前角色尚无宠物，请先完成领养');
     try { updatePetTargetState(petStorageTarget(), () => state); return true; }
-    catch (error) { toast(error.message + '；进度暂存在当前页面，请重试保存或导出备份后再关闭网页。'); return false; }
+    catch (error) { toast(error.message); return false; }
   }
   function petStageCap(stage) {
     return PET_STAGE_CAP[stage] || 100;
@@ -5199,7 +5124,7 @@ export async function initWanbanXiaowu(options = {}) {
     const next = Object.assign({}, state);
     const listName = /^S/.test(id) ? 'completedSide' : 'completedMain';
     next[listName] = Array.from(new Set([].concat(next[listName] || [], id)));
-    next.storyRecords = [{ id, route:route || next.route, title:story?.title || id, summary:story?.summary || '', story:story?.story || '', userName:petPlayerName(next), savedAt:Date.now(), date:todayKey(), snapshot:petSnapshotData(next) }].concat(next.storyRecords || []).slice(0, 120);
+    next.storyRecords = [{ id, route:route || next.route, title:story?.title || id, summary:story?.summary || '', story:story?.story || '', userName:petPlayerName(next), savedAt:Date.now(), date:todayKey(), snapshot:petSnapshotData(next) }].concat(next.storyRecords || []);
     if (id === 'M05') { next.stage = 'juvenile'; next.growth = 0; next.fullness = 80; next.happiness = 80; resetPetSideCountsBeforeStage(next, 'juvenile'); }
     if (id === 'M08') { next.stage = 'adult'; next.growth = 0; resetPetSideCountsBeforeStage(next, 'adult'); }
     if (id === 'M12') { next.stage = 'spirit'; next.route = 'spirit'; next.growth = 0; }
@@ -6416,6 +6341,21 @@ export async function initWanbanXiaowu(options = {}) {
       if (currentTab === 'settings' && !currentGame) syncVisibleSettingsRoleContext();
     });
   }
+  async function clearWanbanStorage() {
+    if (clearingStorage) return;
+    clearingStorage = true;
+    try {
+      await contentArchive.clear();
+      for (const key of localKeysMatching(key => key.startsWith(SCRIPT_ID + '_'))) localStorage.removeItem(key);
+      getHostWindow().removeEventListener('beforeunload', guardFailedStorageOnUnload);
+      getHostWindow().location.reload();
+    } catch (error) {
+      clearingStorage = false;
+      console.warn('[玩伴小屋] storage cleanup failed:', error);
+      toast('无法清理玩伴小屋数据，请检查浏览器的站点存储权限。');
+    }
+  }
+
   function render() {
     if (confirmPetGenerationLeave(render)) return;
     stopHeartChallenge();
@@ -6440,7 +6380,7 @@ export async function initWanbanXiaowu(options = {}) {
         body.className = 'wb-body wb-settings-mode';
         body.innerHTML = '<div class="wb-panel"><div class="wb-section-title">数据读取异常</div><div class="wb-api-status">当前本地数据可能存在不完整或不兼容内容，页面已进入保护模式。请刷新后重新导入备份，或清理异常本地数据。</div><div class="wb-actions"><button class="wb-btn primary" id="wb-render-retry">重新打开</button><button class="wb-btn danger" id="wb-render-clear-local">清理玩伴小屋本地数据</button><button class="wb-btn" id="wb-render-close">关闭</button></div></div>';
         const retry = qs('#wb-render-retry', body); if (retry) retry.onclick = () => { currentTab = 'settings'; render(); };
-        const clear = qs('#wb-render-clear-local', body); if (clear) clear.onclick = () => showConfirm('清理玩伴小屋本地数据', '确定清理玩伴小屋本地数据吗？这会删除本插件的设置、语录、小剧场、游戏记录、进度和题库，但不会清理酒馆其他数据。', () => { Object.keys(localStorage).filter(k => k.indexOf(SCRIPT_ID + '_') === 0).forEach(k => localStorage.removeItem(k)); getHostWindow().location.reload(); });
+        const clear = qs('#wb-render-clear-local', body); if (clear) clear.onclick = () => showConfirm('清理玩伴小屋本地数据', '确定清理玩伴小屋本地数据吗？这会删除本插件的设置、语录、小剧场、游戏记录、进度和题库，但不会清理酒馆其他数据。', clearWanbanStorage);
         const close = qs('#wb-render-close', body); if (close) close.onclick = closePopupShell;
       }
     }
@@ -7002,7 +6942,8 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       if (nameInput && (!currentName || currentName === previousDefault)) nameInput.value = PET_DEFAULT_STORY_NAMES[selectedSpecies] || '宠物';
       qsa('.wb-pet-species-choice', body).forEach(x => x.classList.toggle('selected', x === btn));
     });
-    qs('#wb-pet-test-enter', body).onclick = () => {
+    qs('#wb-pet-test-enter', body).onclick = async event => {
+      event.currentTarget.disabled = true;
       const userName = (qs('#wb-pet-test-user', body)?.value || '').trim() || '你';
       const testPetName = (qs('#wb-pet-test-name', body)?.value || '').trim() || PET_DEFAULT_STORY_NAMES[selectedSpecies] || '宠物';
       const previous = petTrialState();
@@ -7013,16 +6954,8 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
         archives.unshift(archived);
       }
       const nextTrial = Object.assign(defaultPetTestState(), { userName, testEgg:selectedEgg, testSpecies:selectedSpecies, testPetName, cheatMode:!!options.cheatMode, journeyId:Date.now().toString() + '_' + Math.random().toString(36).slice(2, 6), archives });
-      if (!saveJSON(STORAGE_PET_TEST, nextTrial)) return;
       petTrialDataCache = nextTrial;
-      const nextTarget = petTrialStorageTarget();
-      clearPetStateShard(nextTarget);
-      clearPetStoryCursor(nextTarget);
-      if (JSON.stringify(previousTarget) !== JSON.stringify(nextTarget)) {
-        clearPetStateShard(previousTarget);
-        clearPetStoryCursor(previousTarget);
-        pendingPetStates.delete(JSON.stringify(previousTarget));
-      }
+      if (await queueArchiveWrite(STORAGE_PET_TEST, nextTrial)) clearPetTarget(previousTarget);
       withPetTrialActive();
       renderPetHouse();
     };
@@ -8266,8 +8199,8 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     const key = (petFullActivePet()?.id || 'trial') + ':' + date;
     if (petAutoDailyLogRunning[key]) return;
     petAutoDailyLogRunning[key] = true;
-    generatePetDailyLog(info, state, '每日自动记录日志。', cfg, date).then(log => {
-      updatePetTargetState(target, latest => {
+    generatePetDailyLog(info, state, '每日自动记录日志。', cfg, date).then(async log => {
+      await updatePetTargetState(target, latest => {
       if ((latest.logs || {})[date]) return latest;
       latest.logs = Object.assign({}, latest.logs || {}, { [date]:Object.assign({}, log, {
         savedAt:Date.now(),
@@ -8279,7 +8212,6 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       }) });
       return latest;
       });
-      if (petTargetIsCurrent(target)) toast('已自动记录昨日宠物日志');
     }).catch(e => {
       console.warn('[玩伴小屋] auto pet log failed:', e);
     }).finally(() => {
@@ -8428,14 +8360,14 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       + '<div class="wb-pet-dialogue" id="wb-pet-dialogue">' + petDialogueHTML(info, state, charLine) + '</div>'
       + '</div>';
     const room = qs('#wb-pet-room', body);
-    if (pendingPetStates.size) {
-      const notice = body.ownerDocument.createElement('div');
-      notice.className = 'wb-api-status';
-      notice.innerHTML = '<div>宠物进度尚未写入本地，暂存在当前页面。请重试保存或导出备份，刷新或关闭网页会丢失未保存内容。</div><div class="wb-actions"><button class="wb-btn" id="wb-pet-save-retry">重试保存</button><button class="wb-btn" id="wb-pet-save-backup">导出备份</button></div>';
-      qs('.wb-pet-status-card', room).appendChild(notice);
-      qs('#wb-pet-save-retry', room).onclick = () => { flushPetStateSaves(); renderPetHouse(); };
-      qs('#wb-pet-save-backup', room).onclick = exportAllData;
-    }
+    const notice = body.ownerDocument.createElement('div');
+    notice.id = 'wb-pet-save-notice';
+    notice.className = 'wb-api-status';
+    notice.innerHTML = '<div role="status"></div><div class="wb-actions"><button class="wb-btn" id="wb-pet-save-retry">重试保存</button><button class="wb-btn" id="wb-pet-save-backup">导出备份</button></div>';
+    qs('.wb-pet-status-card', room).appendChild(notice);
+    qs('#wb-pet-save-retry', room).onclick = flushArchiveWrites;
+    qs('#wb-pet-save-backup', room).onclick = exportAllData;
+    refreshPetSaveStatus();
     if (isEnded && !storyMode) {
       const actions = body.ownerDocument.createElement('div');
       actions.className = 'wb-actions';
@@ -8551,18 +8483,17 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       renderPetHouse();
     });
     const restart = qs('#wb-pet-restart', room);
-    if (restart) restart.onclick = () => petMiniConfirm('是否确定重新开始？', petCaretakerIsShen(petFullActiveCaretaker()) ? '确定后会清空当前这轮进度，重新选择自由生成或默认剧情，再选择是否开启开挂模式。其他轮次会保留。' : petFullActiveCaretaker() ? '确定后会删除当前这一轮宠物及本轮全部记录，然后重新进入领养登记表；之前轮次会保留。' : '确定后会回到固定剧情的初始选择页，当前特别陪伴进度会清空，之前轮次会保留。', () => {
+    if (restart) restart.onclick = () => petMiniConfirm('是否确定重新开始？', petCaretakerIsShen(petFullActiveCaretaker()) ? '确定后会清空当前这轮进度，重新选择自由生成或默认剧情，再选择是否开启开挂模式。其他轮次会保留。' : petFullActiveCaretaker() ? '确定后会删除当前这一轮宠物及本轮全部记录，然后重新进入领养登记表；之前轮次会保留。' : '确定后会回到固定剧情的初始选择页，当前特别陪伴进度会清空，之前轮次会保留。', async () => {
       const fullCaretaker = petFullActiveCaretaker();
       if (petRuntimeMode === 'test' || petCaretakerIsShen(fullCaretaker)) {
-        if (fullCaretaker) petFullRemoveActivePet(fullCaretaker.id);
+        if (fullCaretaker) await petFullRemoveActivePet(fullCaretaker.id);
         else {
           const oldTarget = petTrialStorageTarget();
           const resetState = Object.assign(defaultPetTestState(), { archives:petTestState().archives || [] });
-          if (!saveJSON(STORAGE_PET_TEST, resetState)) return;
+          // Give the reset state its own journey so the previous shard cannot override it.
+          resetState.journeyId = Date.now().toString() + '_reset';
           petTrialDataCache = resetState;
-          clearPetStateShard(oldTarget);
-          clearPetStoryCursor(oldTarget);
-          pendingPetStates.delete(JSON.stringify(oldTarget));
+          if (await queueArchiveWrite(STORAGE_PET_TEST, resetState)) clearPetTarget(oldTarget);
         }
         petTestInfoCache = null;
         petTestInfoLoading = null;
@@ -8570,7 +8501,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
         return;
       }
       if (fullCaretaker) {
-        petFullRemoveActivePet(fullCaretaker.id);
+        await petFullRemoveActivePet(fullCaretaker.id);
         openPetAdoptionForm(petFullCaretakerById(fullCaretaker.id) || fullCaretaker);
         return;
       }
@@ -8644,7 +8575,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
   function resumePetSpecialCompanion() {
     const data = petFullData();
     const saved = data.caretakers.find(c => petCaretakerIsShen(c) && c.pets?.length);
-    const route = loadJSON(SCRIPT_ID + '_petLastSpecialRoute', '');
+    const route = loadJSON(STORAGE_PET_SPECIAL_ROUTE, '');
     if (saved && (route === 'full' || !petTrialHasSavedPet())) {
       withPetFullActive(saved.id);
       renderPetHouse();
@@ -9191,8 +9122,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     if (id === 'M15' && petRuntimeMode === 'test') state.petInfo = info;
     if (experienced) state.lastCharLine = '这段剧情已经记录下来了。';
     state = updatePetPendingStories(state, info);
-    savePetTestState(state);
-    toast(pendingPetStates.size ? '剧情暂存在当前页面，请重试保存' : '剧情已保存');
+    updatePetTargetState(petStorageTarget(), () => state);
     if (id === 'M15') {
       const fullCaretaker = petFullActiveCaretaker();
       if (fullCaretaker) {
@@ -9599,15 +9529,15 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     };
     qs('#wb-pet-log-save', mask).onclick = () => {
       if (!generated) { toast('请先生成日志'); return; }
-      const saveNow = () => {
+      const saveNow = async () => {
         try {
-        updatePetTargetState(target, next => {
-        next.logs = Object.assign({}, next.logs || {}, { [today]:Object.assign({}, generated, { savedAt:Date.now(), date:today, pet_name:petDisplayName(info, next, generated?.pet_name || '宠物'), pet_stage:petDisplayStage(next), snapshot:petSnapshotData(next) }) });
-        return next;
-        });
-        mask.remove();
-        toast('日志已保存');
-        if (petTargetIsCurrent(target)) renderPetHouse();
+          const saved = await updatePetTargetState(target, next => {
+            next.logs = Object.assign({}, next.logs || {}, { [today]:Object.assign({}, generated, { savedAt:Date.now(), date:today, pet_name:petDisplayName(info, next, generated?.pet_name || '宠物'), pet_stage:petDisplayStage(next), snapshot:petSnapshotData(next) }) });
+            return next;
+          });
+          if (!saved) return;
+          mask.remove();
+          if (petTargetIsCurrent(target)) renderPetHouse();
         } catch (error) { toast(error.message + '；日志仍保留在当前窗口，可重试保存。'); }
       };
       if (existing) petMiniConfirm('覆盖当天日志？', '当前保存会覆盖当天日志，是否确定？', saveNow);
@@ -9791,6 +9721,9 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
 	      + '<div class="wb-muted">一键导出除 API 配置和 API 预设以外的全部内容；导入不会覆盖 API URL、密钥、模型。</div>'
 	      + '<div class="wb-actions"><button class="wb-btn primary" id="wb-export-all" style="flex:1;">导出全部内容</button><button class="wb-btn" id="wb-import-all" style="flex:1;">导入备份</button><input type="file" id="wb-import-all-file" accept=".json,application/json" style="display:none;"></div>'
 	      + '<div class="wb-api-status" id="wb-import-export-status">未选择文件。</div>'
+        + '<label class="wb-switch"><input type="checkbox" id="wb-server-backup-toggle"> 自动备份到酒馆服务器</label>'
+        + '<div class="wb-actions"><button class="wb-btn" id="wb-server-backup-now" type="button">立即备份</button><button class="wb-btn" id="wb-server-backup-restore" type="button">查看服务器备份</button></div>'
+        + '<div class="wb-api-status" id="wb-server-backup-status" role="status"></div>'
 	      + '</div>'
 	      + '</div>';
 	    qs('#wb-theme').value = cfg.theme;
@@ -9836,7 +9769,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       apiDetailsToggle.textContent = open ? '收起配置预设模型' : '展开配置预设模型';
     };
     const avatarInput = qs('#wb-avatar-url'); if (avatarInput) avatarInput.oninput = debounceAutoSaveInjection;
-    const saveAvatarBtn = qs('#wb-save-current-avatar'); if (saveAvatarBtn) saveAvatarBtn.onclick = () => { const input = qs('#wb-avatar-url'); const typed = input ? input.value.trim() : ''; if (typed) { autoSaveInjectionSettingsFromUI(); toast('已保存头像 URL，优先使用该头像'); return; } const url = avatarUrlFromValue(characterAvatarValue(worldRoleUsesCurrentCard() ? currentHostCharacter() : cardForRole(settings()))); if (!url) { toast('未读取到当前角色卡头像'); return; } if (input) input.value = url; autoSaveInjectionSettingsFromUI(); toast('已保存当前角色卡头像到世界观注入'); };
+    const saveAvatarBtn = qs('#wb-save-current-avatar'); if (saveAvatarBtn) saveAvatarBtn.onclick = () => { const input = qs('#wb-avatar-url'); const typed = input ? input.value.trim() : ''; if (typed) { autoSaveInjectionSettingsFromUI();  return; } const url = avatarUrlFromValue(characterAvatarValue(worldRoleUsesCurrentCard() ? currentHostCharacter() : cardForRole(settings()))); if (!url) { toast('未读取到当前角色卡头像'); return; } if (input) input.value = url; autoSaveInjectionSettingsFromUI();  };
     const clearAvatarBtn = qs('#wb-clear-avatar'); if (clearAvatarBtn) clearAvatarBtn.onclick = () => { const input = qs('#wb-avatar-url'); if (input) input.value = ''; autoSaveInjectionSettingsFromUI(); toast('已清除世界观头像'); };
     qs('#wb-load-models-btn').onclick = loadModelsFromUI;
     const apiModelSelect = qs('#wb-api-model'); if (apiModelSelect) apiModelSelect.onchange = updateApiStatusUI;
@@ -9846,6 +9779,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     qs('#wb-load-api-preset').onclick = loadApiPresetFromUI;
     qs('#wb-del-api-preset').onclick = deleteApiPresetFromUI;
     const exportBtn = qs('#wb-export-all'); if (exportBtn) exportBtn.onclick = exportAllData;
+    bindServerBackupSettings();
     const importBtn = qs('#wb-import-all'); if (importBtn) importBtn.onclick = () => { const f = qs('#wb-import-all-file'); if (f) f.click(); };
 	    const importFile = qs('#wb-import-all-file'); if (importFile) importFile.onchange = importAllDataFromFile;
 	    const batchLinesBtn = qs('#wb-batch-lines'); if (batchLinesBtn) batchLinesBtn.onclick = openBatchLineGenerator;
@@ -9928,7 +9862,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
 	    setSettings({ customFonts: fonts, selectedFont: cleanName });
 	    applySelectedFont();
 	    renderSettings();
-	    toast('字体已保存并应用');
+
 	  }
   function selectedWorldPresetNameFromUI() {
     const sel = qs('#wb-world-preset');
@@ -10010,7 +9944,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
   }
   function saveBasicSettingsFromUI() {
     setSettings({ companion: qs('#wb-companion-toggle').checked, theme: qs('#wb-theme').value });
-    toast('基础设置已保存'); render();
+     render();
   }
   function populateModelSelect(model) {
     const sel = qs('#wb-api-model'); if (!sel) return;
@@ -10064,8 +9998,8 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       STORAGE_PET_FULL,
       STORAGE_PET_TEST,
       HEART_STORAGE_KEY,
-      SCRIPT_ID + '_petLastRoute',
-      SCRIPT_ID + '_petLastSpecialRoute',
+      STORAGE_PET_LAST_ROUTE,
+      STORAGE_PET_SPECIAL_ROUTE,
       STORAGE_SUMMARIES,
       STORAGE_SUMMARY_REQ,
       STORAGE_PROGRESS,
@@ -10101,7 +10035,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     }
     if (key === STORAGE_ROLE_CONTEXTS) return Object.fromEntries(Object.entries(safeObject(value)).map(([key, role]) => [key, isolatedRole(safeObject(role), role?.charName || key)]));
     if (key === STORAGE_CARD_ROLES) return safeObject(value);
-    if (key === SCRIPT_ID + '_petLastRoute' || key === SCRIPT_ID + '_petLastSpecialRoute') return value === 'test' ? 'test' : 'full';
+    if (key === STORAGE_PET_LAST_ROUTE || key === STORAGE_PET_SPECIAL_ROUTE) return value === 'test' ? 'test' : 'full';
     if (key === STORAGE_PET_FULL || key === STORAGE_PET_TEST) return safeObject(value);
     if (key === STORAGE_WORLD_PRESETS || key === STORAGE_SUMMARIES) return safeArray(value).filter(x => x && typeof x === 'object');
     if (key === STORAGE_SETTINGS || key === STORAGE_SCORES || key === STORAGE_LINES || key === STORAGE_ROLE_LINES || key === STORAGE_THEATERS || key === STORAGE_LINE_PRESET_SELECTION || key === STORAGE_PROGRESS || key === STORAGE_RECORDS || key === NUMBER_KLOTSKI_BEST_STORAGE_KEY) return safeObject(value);
@@ -10118,51 +10052,79 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       plan[key] = await sanitizeImportValue(key, items[key], currentApi);
     }
     // Older backups omitted the route key; restore it from their pet selection.
-    const routeKey = SCRIPT_ID + '_petLastRoute';
+    const routeKey = STORAGE_PET_LAST_ROUTE;
     if (!Object.hasOwn(plan, routeKey)) {
       const full = plan[STORAGE_PET_FULL];
       if (safeArray(full?.caretakers).some(c => c?.id && safeArray(c.pets).some(p => p?.id))) plan[routeKey] = 'full';
       else if (Object.keys(safeObject(plan[STORAGE_PET_TEST])).length) plan[routeKey] = 'test';
     }
+    if (Object.hasOwn(plan, STORAGE_RECORDS)) {
+      plan[STORAGE_RECORDS] = expandRecordBackup(plan[STORAGE_RECORDS], safeObject(items[BACKUP_RECORD_CONTEXTS]));
+    }
     if (!Object.keys(plan).length) throw new Error('没有找到可导入的玩伴小屋数据。');
     return plan;
   }
   async function commitImportPlan(plan) {
-    if (!Object.hasOwn(plan, STORAGE_RECORDS)) return applyImportPlan(plan);
-    importingRecords = true;
+    const replaceRecords = Object.hasOwn(plan, STORAGE_RECORDS);
+    importingRecords = replaceRecords;
+    importingArchiveData = true;
     try {
-      await Promise.all(recordDatabaseWrites.values());
+      if (replaceRecords) await Promise.all(recordDatabaseWrites.values());
+      await Promise.all(archiveDatabaseWrites.values());
       await contentArchive.hydrate();
       await applyImportPlan(plan);
     } finally {
       importingRecords = false;
+      importingArchiveData = false;
       if (pendingRecords) scheduleRecordsSaveSoon();
+      flushArchiveWrites();
       refreshRecordSaveStatus();
+      refreshPetSaveStatus();
     }
   }
   async function applyImportPlan(plan) {
     const replaceRecords = Object.hasOwn(plan, STORAGE_RECORDS);
-    const archived = Object.fromEntries(Object.entries(plan).filter(([key]) => generatedContentKeys.has(key)));
-    const localKeys = Object.keys(plan).filter(key => key !== STORAGE_RECORDS && !generatedContentKeys.has(key));
-    if (replaceRecords) {
-      const aggregate = { ...plan[STORAGE_RECORDS] };
-      // Replace each existing shard in the same commit without storing it twice.
-      for (const key of recordShardKeys()) {
-        const game = recordShardGame(key);
-        archived[key] = safeArray(aggregate[game]);
-        delete aggregate[game];
-      }
-      archived[STORAGE_RECORDS] = aggregate;
+    const archived = Object.fromEntries(Object.entries(plan).filter(([key]) =>
+      generatedContentKeys.has(key) || petArchiveKeys.has(key) || contentArchive.archived.has(key) || pendingArchiveWrites.has(key)));
+    if (Object.hasOwn(plan, STORAGE_PET_FULL)) archived[STORAGE_PET_ACTIVE_CARETAKER] = null;
+    for (const [key, mode] of [[STORAGE_PET_FULL, 'full'], [STORAGE_PET_TEST, 'test']]) {
+      if (!Object.hasOwn(plan, key)) continue;
+      for (const shardKey of petStateShardKeys(mode)) archived[shardKey] = null;
     }
+    if (Object.hasOwn(plan, STORAGE_PROGRESS)) {
+      archived[STORAGE_PROGRESS] = {};
+      for (const key of progressShardKeys()) archived[key] = null;
+      for (const [game, entry] of Object.entries(plan[STORAGE_PROGRESS])) {
+        if (game && isPlainObject(entry)) archived[progressShardKey(game)] = entry;
+      }
+    }
+    if (replaceRecords) {
+      if (contentArchive.archived.get(STORAGE_ARCHIVE_UPGRADE)) {
+        const stored = readGameRecordRows(contentArchive.archived);
+        const imported = plan[STORAGE_RECORDS];
+        const changes = new Map();
+        for (const game of new Set([...Object.keys(stored), ...Object.keys(imported)])) {
+          if (!game) continue;
+          addGameRecordChanges(contentArchive.archived, changes, game, stored[game] || [], normalizeGameRecords(game, safeArray(imported[game])), { replaceOrder:true });
+        }
+        Object.assign(archived, Object.fromEntries(changes));
+      } else {
+        archived[STORAGE_RECORDS] = {};
+        for (const key of recordShardKeys()) archived[key] = [];
+        for (const [game, history] of Object.entries(plan[STORAGE_RECORDS])) {
+          if (game) archived[recordShardKey(game)] = safeArray(history);
+        }
+      }
+    }
+    const localKeys = Object.keys(plan).filter(key => key !== STORAGE_RECORDS && !Object.hasOwn(archived, key));
     const originals = new Map(localKeys.map(key => [key, localStorage.getItem(key)]));
     try {
       localKeys.forEach(key => {
         pendingDataWrites.delete(key);
-        clearStorageFailure(key);
         if (key === STORAGE_SUMMARY_REQ) localStorage.setItem(key, String(plan[key] || ''));
         else writeStoredJSON(localStorage, key, plan[key], { atomic:true });
       });
-      if (Object.keys(archived).length && !await saveGeneratedContent(() => archived, { keepDraft:false })) {
+      if (Object.keys(archived).length && !await saveGeneratedContent(() => archived, { keepDraft:false, preferDatabase:true, requireReadable:true, immutablePrefix:GAME_RECORD_CONTEXT_PREFIX })) {
         throw new Error(lastStorageWriteError);
       }
     } catch(e) {
@@ -10192,19 +10154,20 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     if (Object.hasOwn(plan, STORAGE_SUMMARIES)) summariesCache = null;
     if (Object.hasOwn(plan, STORAGE_ROLE_CONTEXTS)) roleContextsCache = null;
     if (Object.hasOwn(plan, STORAGE_CARD_ROLES)) cardRolesCache = null;
+    for (const key of Object.keys(archived)) {
+      pendingArchiveWrites.delete(key);
+      failedArchiveKeys.delete(key);
+      petStateShardCache.delete(key);
+      petStoryCursorCache.delete(key);
+    }
     if (Object.hasOwn(plan, STORAGE_SETTINGS)) settingsCache = Object.assign({}, DEFAULT_SETTINGS, safeObject(loadJSON(STORAGE_SETTINGS, {})));
-    if (Object.hasOwn(plan, STORAGE_PET_FULL)) { removePetStateShards('full'); petFullDataCache = null; }
-    if (Object.hasOwn(plan, STORAGE_PET_TEST)) { removePetStateShards('test'); petTrialDataCache = null; }
     if (Object.hasOwn(plan, STORAGE_PET_FULL)) {
+      petFullDataCache = null;
       petFullActiveCaretakerId = '';
-      try { localStorage.removeItem(STORAGE_PET_ACTIVE_CARETAKER); } catch (_) {}
     }
-    if (Object.hasOwn(plan, SCRIPT_ID + '_petLastRoute')) petRuntimeMode = plan[SCRIPT_ID + '_petLastRoute'];
-    for (const [key, entry] of pendingPetStates) {
-      if (Object.hasOwn(plan, entry.target.mode === 'test' ? STORAGE_PET_TEST : STORAGE_PET_FULL)) pendingPetStates.delete(key);
-    }
+    if (Object.hasOwn(plan, STORAGE_PET_TEST)) petTrialDataCache = null;
+    if (Object.hasOwn(plan, STORAGE_PET_LAST_ROUTE)) petRuntimeMode = plan[STORAGE_PET_LAST_ROUTE];
     if (Object.hasOwn(plan, STORAGE_PROGRESS)) {
-      removeProgressShards();
       Object.values(progressSaveTimers).forEach(clearTimeout);
       progressSaveTimers = {};
       progressSaveCache = {};
@@ -10216,10 +10179,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     petTestInfoCache = null;
     petTestInfoLoading = null;
   }
-  function exportAllData() {
-    flushSettingsProgress();
-    if (gameStarted) { try { activeGameController?.save?.(); } catch (_) {} }
-    flushAllProgressSaves(true);
+  function buildBackupData() {
     const data = { app:'玩伴小屋', scriptId:SCRIPT_ID, version:EXTENSION_VERSION, exportedAt:new Date().toISOString(), items:{} };
     exportDataKeys().forEach(key => {
       if (key === STORAGE_SETTINGS) data.items[key] = settingsWithoutApi(loadJSON(key, {}));
@@ -10227,7 +10187,11 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
         try { data.items[key] = localStorage.getItem(key) || ''; }
         catch (_) { data.items[key] = ''; }
       }
-      else if (key === STORAGE_RECORDS) data.items[key] = records();
+      else if (key === STORAGE_RECORDS) {
+        const backup = buildRecordBackup(records());
+        data.items[key] = backup.records;
+        data.items[BACKUP_RECORD_CONTEXTS] = backup.roles;
+      }
       else if (key === STORAGE_PET_TEST) data.items[key] = petTrialState();
       else if (key === STORAGE_PET_FULL) {
         const full = petFullData();
@@ -10239,15 +10203,14 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       }
       else data.items[key] = contentArchive.drafts.get(key) ?? loadJSON(key, null);
     });
-    for (const { target, state } of pendingPetStates.values()) {
-      if (target.mode === 'test') data.items[STORAGE_PET_TEST] = state;
-      else {
-        const caretaker = data.items[STORAGE_PET_FULL]?.caretakers?.find(c => c.id === target.caretakerId);
-        const pet = caretaker?.pets?.find(p => p.id === target.petId);
-        if (pet) pet.state = state;
-      }
-    }
-    const text = JSON.stringify(data, null, 2);
+    return data;
+  }
+
+  function exportAllData() {
+    flushSettingsProgress();
+    if (gameStarted) { try { activeGameController?.save?.(); } catch (_) {} }
+    flushAllProgressSaves(true);
+    const text = JSON.stringify(buildBackupData(), null, 2);
     const blob = new Blob([text], { type:'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = getHostDocument().createElement('a');
@@ -10257,8 +10220,140 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     a.click();
     setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 800);
     const st = qs('#wb-import-export-status'); if (st) st.textContent = '已导出备份：不包含 API 配置和 API 预设。';
-    toast('已导出备份');
   }
+  const serverCheckpoints = createServerCheckpoints({ headers:() => getRequestHeaders() });
+  const SERVER_BACKUP_INTERVAL = 15 * 60 * 1000;
+  let serverBackupTimer = null;
+  let serverBackupTask = null;
+  let serverRecoveryPending = false;
+  let serverBackupStatus = '';
+  let serverBackupItems = '';
+
+  function serverBackupConfig() { return getHostContext()?.extensionSettings?.[SERVER_BACKUP_SETTINGS]; }
+  function setServerBackupStatus(text) {
+    serverBackupStatus = text;
+    const status = qs('#wb-server-backup-status');
+    if (status) status.textContent = text;
+  }
+  function hasArchiveContent() {
+    return Object.values(records()).some(history => history.length) || Object.keys(progress()).length > 0
+      || petFullData().caretakers.some(c => c.pets.length) || petTrialHasSavedPet();
+  }
+  async function checkServerBackupRecovery() {
+    const config = serverBackupConfig();
+    if (!config?.enabled || hasArchiveContent()) return;
+    serverRecoveryPending = true;
+    try {
+      if (await serverCheckpoints.account() !== config.account) throw new Error('备份账号已变更，请重新开启自动备份');
+      serverRecoveryPending = (await serverCheckpoints.list(config.account)).length > 0;
+      if (serverRecoveryPending) setServerBackupStatus('本机存档为空，酒馆服务器有备份。恢复前已暂停自动备份。');
+    } catch (error) { setServerBackupStatus('暂时无法检查服务器备份。' + error.message); }
+  }
+  function scheduleServerBackup() {
+    const config = serverBackupConfig();
+    if (clearingStorage || !config?.enabled || serverBackupTimer != null || serverRecoveryPending) return;
+    serverBackupTimer = getHostWindow().setTimeout(() => {
+      serverBackupTimer = null;
+      void runServerBackup();
+    }, Math.max(30000, Number(config.lastSavedAt || 0) + SERVER_BACKUP_INTERVAL - Date.now()));
+  }
+  function runServerBackup() {
+    if (serverBackupTask) return serverBackupTask;
+    const config = serverBackupConfig();
+    if (clearingStorage || !config?.enabled || serverRecoveryPending || !hasArchiveContent()) return Promise.resolve(false);
+    if (!contentArchive.archived.get(STORAGE_ARCHIVE_UPGRADE) || pendingRecordGames.size || pendingArchiveWrites.size
+      || Object.keys(progressSaveCache).length || progressDeleteCache.size) {
+      setServerBackupStatus('仍有本地存档等待写入，暂缓服务器备份。');
+      scheduleServerBackup();
+      return Promise.resolve(false);
+    }
+    serverBackupTask = (async () => {
+      try {
+        if (await serverCheckpoints.account() !== config.account || serverBackupConfig() !== config || !config.enabled) {
+          throw new Error('备份账号已变更，请重新开启自动备份');
+        }
+        if (pendingRecordGames.size || pendingArchiveWrites.size) { scheduleServerBackup(); return false; }
+        const data = buildBackupData();
+        const serialized = JSON.stringify(data.items);
+        if (serialized === serverBackupItems) return true;
+        const entry = await serverCheckpoints.save({ ...data, items:JSON.parse(serialized) }, config.account);
+        serverBackupItems = serialized;
+        if (serverBackupConfig() === config) {
+          config.lastSavedAt = entry.savedAt;
+          getHostContext()?.saveSettingsDebounced?.();
+        }
+        setServerBackupStatus('最近校验通过的备份 · ' + new Date(entry.savedAt).toLocaleString());
+        return true;
+      } catch (error) {
+        setServerBackupStatus('服务器备份未完成。' + error.message);
+        return false;
+      } finally { serverBackupTask = null; }
+    })();
+    return serverBackupTask;
+  }
+  async function showServerBackupRestore() {
+    try {
+      const account = await serverCheckpoints.account();
+      const entries = await serverCheckpoints.list(account);
+      if (!entries.length) { setServerBackupStatus('当前酒馆账号暂无服务器备份。'); return; }
+      const doc = getHostDocument();
+      const mask = doc.createElement('div');
+      mask.className = modalMaskClass();
+      mask.innerHTML = '<div class="wb-modal"><div class="wb-modal-title">酒馆服务器备份</div><select class="wb-select" aria-label="选择备份">'
+        + entries.map(entry => '<option value="' + esc(entry.name) + '">' + esc(new Date(entry.savedAt).toLocaleString()) + '</option>').join('')
+        + '</select><div class="wb-actions"><button class="wb-btn primary" data-action="restore">恢复选中备份</button><button class="wb-btn" data-action="close">关闭</button></div></div>';
+      appendModalMask(mask);
+      qs('[data-action="close"]', mask).onclick = () => mask.remove();
+      qs('[data-action="restore"]', mask).onclick = () => {
+        const name = qs('select', mask).value;
+        mask.remove();
+        showConfirm('恢复服务器备份', '恢复会替换当前玩伴小屋存档。如需保留此页面的进度，请先导出。', async () => {
+          try {
+            const data = await serverCheckpoints.load(name, account);
+            await commitImportPlan(await buildImportPlan(data.items));
+            serverRecoveryPending = false;
+            serverBackupItems = '';
+            setServerBackupStatus('已从酒馆服务器恢复备份。');
+            renderSettings();
+          } catch (error) { setServerBackupStatus('恢复失败。' + error.message); }
+        });
+      };
+    } catch (error) { setServerBackupStatus('读取服务器备份失败。' + error.message); }
+  }
+  function bindServerBackupSettings() {
+    const toggle = qs('#wb-server-backup-toggle');
+    toggle.checked = !!serverBackupConfig()?.enabled;
+    const last = serverBackupConfig()?.lastSavedAt;
+    setServerBackupStatus(serverBackupStatus || (last ? '最近校验通过的备份 · ' + new Date(last).toLocaleString() : ''));
+    toggle.onchange = () => {
+      const context = getHostContext();
+      if (!toggle.checked) {
+        if (serverBackupConfig()) { serverBackupConfig().enabled = false; context.saveSettingsDebounced?.(); }
+        if (serverBackupTimer != null) getHostWindow().clearTimeout(serverBackupTimer);
+        serverBackupTimer = null;
+        return;
+      }
+      toggle.checked = false;
+      showConfirm('开启酒馆服务器备份', '游戏日志、宠物档案和角色内容会备份到当前酒馆账号。自动备份每 15 分钟最多一次。', async () => {
+        try {
+          const account = await serverCheckpoints.account();
+          if (!context?.extensionSettings || typeof context.saveSettingsDebounced !== 'function') throw new Error('酒馆扩展设置不可用');
+          context.extensionSettings[SERVER_BACKUP_SETTINGS] = { enabled:true, account, lastSavedAt:0 };
+          context.saveSettingsDebounced();
+          toggle.checked = true;
+          await checkServerBackupRecovery();
+          scheduleServerBackup();
+        } catch (error) { setServerBackupStatus('无法开启服务器备份。' + error.message); }
+      });
+    };
+    qs('#wb-server-backup-now').onclick = () => {
+      if (!serverBackupConfig()?.enabled) { setServerBackupStatus('请先开启酒馆服务器备份。'); return; }
+      if (serverRecoveryPending) { setServerBackupStatus('请先检查并恢复已有的服务器备份。'); return; }
+      void runServerBackup();
+    };
+    qs('#wb-server-backup-restore').onclick = showServerBackupRestore;
+  }
+
   function importAllDataFromFile(e) {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
@@ -10297,13 +10392,13 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     };
     reader.readAsText(file, 'utf-8');
   }
-  function saveApiConfigFromUI() { setSettings({ apiUrl: qs('#wb-api-url').value.trim(), apiKey: qs('#wb-api-key').value.trim(), apiModel: qs('#wb-api-model').value || 'gpt-4o-mini' }); updateApiStatusUI(); toast('API配置已保存'); }
+  function saveApiConfigFromUI() { setSettings({ apiUrl: qs('#wb-api-url').value.trim(), apiKey: qs('#wb-api-key').value.trim(), apiModel: qs('#wb-api-model').value || 'gpt-4o-mini' }); updateApiStatusUI();  }
   function clearApiConfigFromUI() { qs('#wb-api-url').value=''; qs('#wb-api-key').value=''; qs('#wb-api-model').innerHTML='<option value="">请先加载模型列表</option>'; setSettings({ apiUrl:'', apiKey:'', apiModel:'' }); updateApiStatusUI(); toast('API配置已清除'); }
   function saveApiPresetFromUI() {
     const name = qs('#wb-api-preset-name').value.trim(); if (!name) { toast('请输入 API 预设名称'); return; }
     const arr = apiPresets().filter(x => x.name !== name);
     arr.unshift({ name, apiUrl: qs('#wb-api-url').value.trim(), apiKey: qs('#wb-api-key').value.trim(), apiModel: qs('#wb-api-model').value || 'gpt-4o-mini' });
-    saveApiPresets(arr); toast('API 预设已保存'); renderSettings();
+    saveApiPresets(arr);  renderSettings();
   }
   function loadApiPresetFromUI() { const idx = parseInt(qs('#wb-api-preset').value, 10); const pr = apiPresets()[idx]; if (!pr) return; qs('#wb-api-url').value=pr.apiUrl||''; qs('#wb-api-key').value=pr.apiKey||''; populateModelSelect(pr.apiModel||''); updateApiStatusUI(); toast('API 预设已载入'); }
   function deleteApiPresetFromUI() { const idx = parseInt(qs('#wb-api-preset').value, 10); const arr = apiPresets(); if (!arr[idx]) return; showConfirm('删除 API 预设','确定删除这个 API 预设吗？',()=>{ arr.splice(idx,1); saveApiPresets(arr); renderSettings(); }); }
@@ -10915,7 +11010,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     };
     qs('#wb-aisum-req', modal).oninput = e => saveSummaryReq(e.target.value);
     qs('#wb-aisum-generate', modal).onclick = async () => { const content = qs('#wb-aisum-content', modal).value.trim(); const req = qs('#wb-aisum-req', modal).value.trim(); if (!content) { toast('请先输入主线内容'); return; } if (!req) { toast('请填写总结要求'); return; } const prompt = '你现在的任务是：对当前主线内容进行结构化“大总结”。\n【核心要求】\n* 必须严格按照“填写要求”来控制总结粒度和内容\n* 只输出总结结果，不要解释，不要寒暄，不要任何额外说明\n* 每一条必须是独立信息点，信息密度高，避免空话\n* 所有总结必须来源于主线内容，不允许编造\n* 禁止出现任何markdown符号\n────────────────\n【填写要求】\n' + req + '\n────────────────\n【主线内容】\n' + content + '\n────────────────\n现在开始生成大总结。'; const btn = qs('#wb-aisum-generate', modal); btn.disabled = true; btn.textContent = '生成中...'; try { const result = await callApiText(workCfg, prompt, '你是剧情总结助手。只输出总结正文，不要解释。', undefined, undefined, { includeRoleContext:false }); qs('#wb-aisum-result', modal).value = result; qs('#wb-aisum-result-wrap', modal).style.display = ''; qs('#wb-aisum-save', modal).style.display = ''; if (!qs('#wb-aisum-name', modal).value.trim()) qs('#wb-aisum-name', modal).value = 'AI大总结 ' + new Date().toLocaleString(); toast('大总结生成完成，请检查后保存'); } catch(e) { toast('生成失败：' + (e && e.message ? e.message : e)); } finally { btn.disabled = false; btn.textContent = '重新生成'; } };
-    qs('#wb-aisum-save', modal).onclick = () => { const name = qs('#wb-aisum-name', modal).value.trim(); const content = qs('#wb-aisum-result', modal).value.trim(); if (!name || !content) { toast('请输入保存标题并确认生成内容'); return; } const arr = summaries(); const saved = { id:'sum_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), name, content }; arr.unshift(saved); saveSummaries(arr); setSettings({ summaryId: saved.id }); refreshSummaryInjectionUI(saved.id); modal.remove(); renderSummaryManagerList(mask); toast('AI大总结已保存并导入'); };
+    qs('#wb-aisum-save', modal).onclick = () => { const name = qs('#wb-aisum-name', modal).value.trim(); const content = qs('#wb-aisum-result', modal).value.trim(); if (!name || !content) { toast('请输入保存标题并确认生成内容'); return; } const arr = summaries(); const saved = { id:'sum_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), name, content }; arr.unshift(saved); saveSummaries(arr); setSettings({ summaryId: saved.id }); refreshSummaryInjectionUI(saved.id); modal.remove(); renderSummaryManagerList(mask);  };
     qs('#wb-aisum-cancel', modal).onclick = () => modal.remove();
   }
 
@@ -12145,8 +12240,57 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     view.setTimeout(schedule, 10000);
   }
 
+  function buildArchiveUpgrade(archives) {
+    const changes = new Map();
+    const legacy = new Map(Object.entries(safeObject(archives.get(STORAGE_RECORDS))));
+    for (const [key, value] of archives) {
+      const game = recordShardGame(key);
+      if (game && Array.isArray(value)) legacy.set(game, value);
+    }
+    for (const [game, history] of legacy) {
+      if (game && Array.isArray(history)) addGameRecordChanges(archives, changes, game, [], normalizeGameRecords(game, history));
+    }
+    const trial = archives.get(STORAGE_PET_TEST);
+    const trialKey = petStateShardKey({ mode:'test', journeyId:trial?.journeyId || '' });
+    for (const [key, value] of archives) {
+      if (!key.startsWith(STORAGE_PET_STATE_SHARD_PREFIX) || !isPlainObject(value?.state) || key.endsWith('__state2')) continue;
+      const valueForArchive = key === trialKey ? { ...value, state:omitDuplicateTrialArchives(value.state, trial, true) } : value;
+      for (const [partKey, part] of petArchiveChanges(archives, key, valueForArchive)) changes.set(partKey, part);
+    }
+    return changes;
+  }
+
   async function init() {
     await contentArchive.hydrate();
+    let repaired = false;
+    try {
+      if (!contentArchive.readable()) throw new Error('浏览器存档库暂时无法读取');
+      if (!contentArchive.archived.get(STORAGE_ARCHIVE_UPGRADE)) {
+        // Reading length separately distinguishes an empty storage area from a denied read.
+        const legacyArchives = Array.from({ length:localStorage.length }, (_, index) => localStorage.key(index))
+          .filter(key => key && (generatedContentKeys.has(key) || key === STORAGE_RECORDS || recordShardGame(key)
+            || isPetArchiveKey(key) || key === STORAGE_PROGRESS || isProgressShardKey(key)));
+        await contentArchive.migrate(legacyArchives, { strict:true });
+        repaired = await contentArchive.repairOnce(STORAGE_ARCHIVE_UPGRADE,
+          key => key === STORAGE_RECORDS || !!recordShardGame(key) || isPetArchiveKey(key)
+            || isGameRecordRow(key) || key.startsWith(GAME_RECORD_CONTEXT_PREFIX),
+          buildArchiveUpgrade, { verify:true });
+      }
+    } catch (error) {
+      console.warn('[玩伴小屋] 旧存档整理未完成:', error);
+      toast('存档暂时无法完成整理，已有内容保留。请刷新后重试。');
+    }
+    petFullDataCache = null;
+    petTrialDataCache = null;
+    recordsCache = null;
+    progressCache = null;
+    progressReadCache.clear();
+    settingsCache = null;
+    petFullActiveCaretakerId = String(loadJSON(STORAGE_PET_ACTIVE_CARETAKER, '') || '');
+    petRuntimeMode = loadJSON(STORAGE_PET_LAST_ROUTE, '') === 'test' ? 'test'
+      : (safeObject(loadJSON(STORAGE_PET_FULL, {})).caretakers?.length ? 'full' : 'test');
+    if (repaired) toast('旧存档已整理并校验，可继续游玩。');
+    if (contentArchive.archived.get(STORAGE_ARCHIVE_UPGRADE)) void checkServerBackupRecovery();
     addMenuItem();
     bindRuntimeVisibility();
     bindPersistenceInputTracking();
@@ -12208,13 +12352,13 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       let saved;
       if (existing) { saved = Object.assign({}, existing, { name, content }); arr[idx] = saved; }
       else { saved = { id:'sum_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), name, content }; arr.unshift(saved); }
-      saveSummaries(arr); setSettings({ summaryId: saved.id }); refreshSummaryInjectionUI(saved.id); editor.remove(); renderSummaryManagerList(mask); toast('大总结已保存并导入');
+      saveSummaries(arr); setSettings({ summaryId: saved.id }); refreshSummaryInjectionUI(saved.id); editor.remove(); renderSummaryManagerList(mask);
     };
   }
   function closeSummaryModal(mask) { if (mask) mask.remove(); const ed = qs('#wb-summary-editor-mask', getHostDocument()); if (ed) ed.remove(); }
   function saveSettingsFromUI() {
     autoSaveInjectionSettingsFromUI();
-    toast('注入设置已保存'); render();
+     render();
   }
   async function saveWorldPresetFromUI() {
     if (!currentHostCharacter()) { toast('请先在酒馆打开要保存到的角色卡'); return; }
@@ -12233,7 +12377,7 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
     arr.unshift(role);
     saveWorldPresets(arr);
     activateCompanionRole(role, { makeDefault:true });
-    toast('已保存当前角色配置：' + name);
+
     renderSettings();
   }
   function resetCurrentWorldDefaultFromUI() {
@@ -12431,12 +12575,13 @@ function gachaSellProp(item){ const s=gachaState(), count=Math.max(0,Number(s.pr
       await new Promise(resolve => typeof view.requestAnimationFrame === 'function' ? view.requestAnimationFrame(resolve) : view.setTimeout(resolve, 0));
     }
     if (currentGame !== id || gameStarted || !startCover?.isConnected) return;
+    const roundRole = await startingRoleContext(currentLinePreset(id), resumeState);
+    if (currentGame !== id || gameStarted || !startCover.isConnected) return;
     delete startCover.dataset.loading;
     startCover.disabled = false;
     if (!resumeState) clearProgress(id);
     cancelGameEntryPrompt();
-    currentRoundRoleContext = !savedRole(companionRoleKey()) && resumeState?.roleContext
-      ? isolatedRole(resumeState.roleContext) : roleContextSnapshot(currentLinePreset(id));
+    currentRoundRoleContext = roundRole;
     currentRoundProgressRecordId = String(resumeState?.progressRecordId || ('rec_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8)));
     setCurrentLinePreset(id, roleKeyOf(currentRoundRoleContext));
     if (resumeState?.gachaProp) prepareGameProp(id,resumeState); else if (forceNew) prepareGameProp(id,null);
@@ -12706,7 +12851,7 @@ function showGameRecords(game, page) {
     const doc = getHostDocument();
     const old = qs('#wb-record-mask', doc); if (old) old.remove();
     const g = GAME_META[game] || { name: '游戏' };
-    const arr = (records()[game] || []).map((r,i) => Object.assign({ id:'legacy_' + i }, r));
+    const arr = records()[game] || [];
     const pageSize = 12, total = Math.max(1, Math.ceil(arr.length / pageSize));
     page = Math.min(page, total);
     const headers = recordTableHeaders(game);
@@ -12870,7 +13015,7 @@ function showGameRecords(game, page) {
 	      updateRecord(meta.game, meta.recordId, { favoriteTheater: { title: title || '角色互动小剧场', text, savedAt: Date.now() } }, true);
 	      fav.textContent = '♥ 已收藏';
 	      fav.disabled = true;
-	      toast('已收藏小剧场到游戏记录');
+
 	    };
 	    qs('#wb-text-close', mask).onclick = () => mask.remove();
 	  }
@@ -12878,7 +13023,15 @@ function showGameRecords(game, page) {
     const cfg = settings(); const rec = (records()[game] || []).find(r => r.id === recordId); if (!rec) { toast('未找到游戏记录'); return ''; }
     const roleName = rec.companion || displayCharNameForGame(game);
     const fallback = roleName + '回顾了这局' + ((GAME_META[game] || {}).name || '游戏') + '：' + (rec.scoreText || formatRecordResult(rec.result)) + '。用时不长，但关键过程很清楚；你有几步处理得不错，也有可以调整的地方。下次再开局，可以从这次的转折点开始改。';
-    if (!cfg.apiUrl || !cfg.apiModel) { updateRecord(game, recordId, { log:fallback }, true); toast('已生成离线日志'); return fallback; }
+    const saveLog = (log, logSource, logError = '') => {
+      if (!updateRecord(game, recordId, { log, logSource, logError }, true)) {
+        toast('游戏记录已不存在，无法保存日志。');
+        return '';
+      }
+      flushRecordsSave();
+      return log;
+    };
+    if (!cfg.apiUrl || !cfg.apiModel) return saveLog(fallback, 'local');
 	    const theaterInfo = rec.theaterInfo || {};
 	    const logCfg = rec.roleContext ? withRoleContext(cfg, rec.roleContext) : rolePromptConfig(roleName, cfg);
 	    const normalizedScoreText = String(rec.scoreText || '').replace(new RegExp(String(roleName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), '{{char}}').replace(new RegExp('TA' + '赢', 'g'), '{{char}}赢').replace(/TA/g, '{{char}}');
@@ -12893,12 +13046,11 @@ function showGameRecords(game, page) {
       // unhelpful generic "generation failed" message.
       const reason = String(e?.message || e || '未知 API 错误').replace(/\s+/g, ' ').trim().slice(0, 180);
       console.warn('[玩伴小屋] game log API failed; using local log:', e);
-      updateRecord(game, recordId, { log:fallback, logSource:'local', logError:reason }, true);
-      toast('AI日志失败，已使用本地日志：' + reason);
-      return fallback;
+      const log = saveLog(fallback, 'local', reason);
+      if (log) toast('AI 日志生成失败，已生成离线日志：' + reason);
+      return log;
     }
-    updateRecord(game, recordId, { log, logSource:'ai', logError:'' }, true);
-    return log;
+    return saveLog(log, 'ai');
   }
   function queuePendingGameReward(reward) {
     if (typeof reward !== 'function') return;
@@ -13025,10 +13177,11 @@ function showGameRecords(game, page) {
       const logBtn = qs('#wb-generate-log', mask);
       const logBtnHandler = async () => {
         if (logBtn) { logBtn.disabled = true; logBtn.textContent = '生成中...'; }
-        await generateGameLog(game, rec.id);
+        const log = await generateGameLog(game, rec.id);
         if (logBtn) {
           logBtn.disabled = false;
-          logBtn.textContent = '查看日志';
+          logBtn.textContent = log ? '查看日志' : '生成日志';
+          if (!log) return;
           logBtn.onclick = () => { const latest = (records()[game] || []).find(r => r.id === rec.id); if (latest) showRecordLogModal(latest, game); };
         }
       };
